@@ -1,0 +1,11 @@
+.venv/
+__pycache__/
+*.pyc
+bin/
+Notcher.exe
+notcher_config.json
+notcher.log
+Notcher-Portable-Win11.zip
+frontend/node_modules/
+frontend/dist/
+.pytest_cache/

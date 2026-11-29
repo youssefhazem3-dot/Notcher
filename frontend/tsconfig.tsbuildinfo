@@ -1,0 +1,1 @@
+{"root":["./src/app.tsx","./src/api.ts","./src/language.ts","./src/main.tsx","./src/types.ts","./src/components/backgroundtab.tsx","./src/components/captionstab.tsx","./src/components/chaptereditor.tsx","./src/components/exportdock.tsx","./src/components/previewstage.tsx","./src/components/topbar.tsx","./src/components/voicetab.tsx"],"version":"5.9.3"}

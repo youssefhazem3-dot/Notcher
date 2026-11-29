@@ -1,0 +1,220 @@
+import { Loader2, Play, Search, Sparkles, Square } from "lucide-react";
+import { useMemo, useState } from "react";
+import type { DetectedLanguage } from "../language";
+import type { VoiceInfo, VoiceSettings } from "../types";
+
+interface VoiceTabProps {
+  voices: VoiceInfo[];
+  loadingVoices: boolean;
+  detectedLang: DetectedLanguage;
+  hasText: boolean;
+  settings: VoiceSettings;
+  previewState: "idle" | "loading" | "playing";
+  onChange: (next: VoiceSettings) => void;
+  onTogglePreview: () => void;
+}
+
+export function VoiceTab({
+  voices,
+  loadingVoices,
+  detectedLang,
+  hasText,
+  settings,
+  previewState,
+  onChange,
+  onTogglePreview,
+}: VoiceTabProps) {
+  const [query, setQuery] = useState("");
+
+  const grouped = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    const filtered = q
+      ? voices.filter(
+          (v) =>
+            v.display_name.toLowerCase().includes(q) ||
+            v.language_name.toLowerCase().includes(q) ||
+            v.short_name.toLowerCase().includes(q) ||
+            v.locale.toLowerCase().includes(q)
+        )
+      : voices;
+
+    const map = new Map<string, { code: string; name: string; items: VoiceInfo[] }>();
+    for (const v of filtered) {
+      let bucket = map.get(v.language_code);
+      if (!bucket) {
+        bucket = { code: v.language_code, name: v.language_name, items: [] };
+        map.set(v.language_code, bucket);
+      }
+      bucket.items.push(v);
+    }
+
+    const list = Array.from(map.values());
+    // Pin detected chapter language right at the top when text is pasted
+    list.sort((a, b) => {
+      if (hasText && a.code === detectedLang.code && b.code !== detectedLang.code) return -1;
+      if (hasText && b.code === detectedLang.code && a.code !== detectedLang.code) return 1;
+      return 0;
+    });
+    return list;
+  }, [voices, query, detectedLang.code, hasText]);
+
+  const currentVoice = useMemo(
+    () => voices.find((v) => v.short_name === settings.voice),
+    [voices, settings.voice]
+  );
+
+  const matchingFirstVoice = useMemo(
+    () => voices.find((v) => v.language_code === detectedLang.code),
+    [voices, detectedLang.code]
+  );
+
+  const showLangSwitchHint =
+    hasText &&
+    matchingFirstVoice &&
+    currentVoice &&
+    currentVoice.language_code !== detectedLang.code;
+
+  const update = (patch: Partial<VoiceSettings>) =>
+    onChange({ ...settings, ...patch });
+
+  return (
+    <div className="flex flex-col gap-2.5">
+      {/* Quick 1-click switch suggestion if pasted text is in another language */}
+      {showLangSwitchHint && matchingFirstVoice && (
+        <div className="px-2.5 py-1.5 rounded-lg bg-amber-500/10 border border-amber-500/25 flex items-center justify-between gap-2 text-[11.5px]">
+          <span className="text-amber-200 truncate">
+            {detectedLang.label} text detected
+          </span>
+          <button
+            type="button"
+            onClick={() => update({ voice: matchingFirstVoice.short_name })}
+            className="px-2 py-0.5 rounded-md bg-amber-500 hover:bg-amber-400 text-[#0E0E10] font-semibold text-[11px] shrink-0 transition-colors cursor-pointer"
+          >
+            Use {matchingFirstVoice.display_name.split("—")[0].trim()}
+          </button>
+        </div>
+      )}
+
+      {/* Search + Preview row */}
+      <div className="flex items-center gap-2">
+        <div className="relative flex-1">
+          <Search className="w-3.5 h-3.5 text-zinc-500 absolute left-3 top-1/2 -translate-y-1/2" />
+          <input
+            type="text"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            placeholder="Filter famous voices by language or name..."
+            className="w-full h-8.5 pl-8.5 pr-3 rounded-lg bg-[#121215] border border-zinc-800 text-xs text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-amber-500/60"
+          />
+        </div>
+        <button
+          type="button"
+          onClick={onTogglePreview}
+          disabled={previewState === "loading"}
+          className="h-8.5 px-3 rounded-lg bg-[#121215] border border-zinc-800 hover:border-amber-500/50 text-xs font-medium text-zinc-200 hover:text-amber-300 inline-flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-60"
+        >
+          {previewState === "loading" ? (
+            <Loader2 className="w-3.5 h-3.5 animate-spin text-amber-400" />
+          ) : previewState === "playing" ? (
+            <Square className="w-3 h-3 fill-amber-400 text-amber-400" />
+          ) : (
+            <Play className="w-3.5 h-3.5 fill-current" />
+          )}
+          <span>{previewState === "playing" ? "Stop" : "Preview"}</span>
+        </button>
+      </div>
+
+      {/* Clean Curated Language-Grouped Voice List */}
+      <div className="h-[132px] overflow-y-auto rounded-xl border border-zinc-800/90 bg-[#121215] p-1.5 space-y-1.5">
+        {loadingVoices ? (
+          <div className="h-full flex items-center justify-center text-xs text-zinc-500 gap-2">
+            <Loader2 className="w-4 h-4 animate-spin text-amber-400" />
+            Loading curated voices...
+          </div>
+        ) : grouped.length === 0 ? (
+          <div className="h-full flex items-center justify-center text-xs text-zinc-500">
+            No matching voices found.
+          </div>
+        ) : (
+          grouped.map((group) => {
+            const isDetected = hasText && group.code === detectedLang.code;
+            return (
+              <div key={group.code}>
+                <div
+                  className={`px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider flex items-center gap-1 ${
+                    isDetected ? "text-amber-400" : "text-zinc-500"
+                  }`}
+                >
+                  {isDetected && <Sparkles className="w-2.5 h-2.5" />}
+                  <span>
+                    {group.name}
+                    {isDetected ? " (Detected)" : ""}
+                  </span>
+                </div>
+                {group.items.map((v) => {
+                  const selected = settings.voice === v.short_name;
+                  return (
+                    <button
+                      key={v.short_name}
+                      type="button"
+                      onClick={() => update({ voice: v.short_name })}
+                      className={`w-full text-left px-2.5 py-1.5 rounded-lg text-xs flex items-center justify-between transition-colors cursor-pointer ${
+                        selected
+                          ? "bg-amber-500/15 text-amber-300 font-medium"
+                          : "text-zinc-300 hover:bg-zinc-800/70"
+                      }`}
+                    >
+                      <span className="truncate">{v.display_name}</span>
+                      {selected && (
+                        <span className="w-1.5 h-1.5 rounded-full bg-amber-400 shrink-0 ml-2" />
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+            );
+          })
+        )}
+      </div>
+
+      {/* Speed & Pitch sliders */}
+      <div className="grid grid-cols-2 gap-4 pt-0.5">
+        <div className="flex flex-col gap-1.5">
+          <div className="flex items-center justify-between text-xs">
+            <span className="text-zinc-300">Speed</span>
+            <span className="text-amber-400 font-medium tabular-nums">
+              {settings.speed.toFixed(2)}x
+            </span>
+          </div>
+          <input
+            type="range"
+            min={0.75}
+            max={1.5}
+            step={0.05}
+            value={settings.speed}
+            onChange={(e) => update({ speed: Number(e.target.value) })}
+            className="notcher-slider w-full"
+          />
+        </div>
+
+        <div className="flex flex-col gap-1.5">
+          <div className="flex items-center justify-between text-xs">
+            <span className="text-zinc-300">Pitch</span>
+            <span className="text-zinc-300 font-medium tabular-nums">
+              {settings.pitch > 0 ? `+${settings.pitch}` : settings.pitch}Hz
+            </span>
+          </div>
+          <input
+            type="range"
+            min={-15}
+            max={15}
+            step={1}
+            value={settings.pitch}
+            onChange={(e) => update({ pitch: Number(e.target.value) })}
+            className="notcher-slider w-full"
+          />
+        </div>
+      </div>
+    </div>
+  );
+}
