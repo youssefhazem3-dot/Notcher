@@ -8,7 +8,12 @@ from backend.services.captions import (
     group_words_into_batches,
     hex_to_ass_color,
 )
-from backend.services.tts import WordTiming, interpolate_sentence_words, split_text_for_tts
+from backend.services.tts import (
+    WordTiming,
+    align_words_with_original_text,
+    interpolate_sentence_words,
+    split_text_for_tts,
+)
 
 
 def _sample_video(w: int = 1920, h: int = 1080) -> VideoInfo:
@@ -123,6 +128,58 @@ def test_arabic_rtl_detection_and_cairo_font():
     assert "\u202B" in ass_text
     assert "PlayResX: 1080" in ass_text
     assert "PlayResY: 1920" in ass_text
+
+
+def test_punctuation_alignment_and_paragraph_pauses():
+    orig = "Subaru: [——Uwah, it’s just as I was told.] cleaner — however, “Apprentice”"
+    # Simulated punctuation-stripped Edge TTS WordBoundary stream
+    raw = [
+        WordTiming("Subaru", 0.1, 0.5, 0),
+        WordTiming("Uwah", 0.6, 0.9, 0),
+        WordTiming("it's", 0.95, 1.15, 0),
+        WordTiming("just", 1.2, 1.4, 0),
+        WordTiming("as", 1.45, 1.6, 0),
+        WordTiming("I", 1.65, 1.75, 0),
+        WordTiming("was", 1.8, 2.0, 0),
+        WordTiming("told", 2.05, 2.4, 0),
+        WordTiming("cleaner", 2.5, 2.9, 0),
+        WordTiming("however", 3.0, 3.4, 0),
+        WordTiming("Apprentice", 3.5, 4.0, 0),
+    ]
+    aligned = align_words_with_original_text(orig, raw, paragraph_id=0, total_duration=4.1)
+    texts = [w.text for w in aligned]
+    assert texts[0] == "Subaru:"
+    assert texts[1] == "[——Uwah,"
+    assert texts[7] == "told.]"
+    assert texts[8] == "cleaner —"
+    assert texts[9] == "however,"
+    assert texts[10] == "“Apprentice”"
+
+    # Verify batches NEVER merge across paragraph_id and preserve silence pause between paragraphs
+    p_words = [
+        WordTiming("First", 0.0, 0.3, paragraph_id=0),
+        WordTiming("line.", 0.3, 0.6, paragraph_id=0),
+        WordTiming("Second", 1.25, 1.5, paragraph_id=1),
+        WordTiming("paragraph.", 1.5, 1.9, paragraph_id=1),
+    ]
+    batches = group_words_into_batches(p_words, words_per_chunk=6, preset="reading_block")
+    assert len(batches) == 2
+    assert batches[0].paragraph_id == 0
+    assert batches[1].paragraph_id == 1
+    assert batches[0].end == 0.6
+    assert batches[1].start == 1.25
+
+
+def test_reddit_title_card_renders_ltr_and_rtl(tmp_path):
+    from backend.services.title_card import render_reddit_title_card
+
+    en_png = tmp_path / "en_card.png"
+    render_reddit_title_card("Re:Zero Arc 7 — Chapter 3: The Butler's Hubris", 1080, 1920, en_png)
+    assert en_png.exists() and en_png.stat().st_size > 15_000
+
+    ar_png = tmp_path / "ar_card.png"
+    render_reddit_title_card("الفصل الثالث: القاعة الصامتة تحت ضوء القمر", 1920, 1080, ar_png)
+    assert ar_png.exists() and ar_png.stat().st_size > 15_000
 
 
 def test_batch_grouping_breaks_at_sentence_boundaries():

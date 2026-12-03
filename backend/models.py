@@ -78,6 +78,7 @@ class VoicePreviewRequest(BaseModel):
 
 
 class RenderRequest(BaseModel):
+    title: str = ""
     text: str = Field(min_length=1)
     video_path: str = Field(min_length=1)
     output_path: str = Field(min_length=1)

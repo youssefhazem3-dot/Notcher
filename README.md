@@ -27,6 +27,8 @@
 
 ## Features
 
+- **Reddit-Style Intro Title Card:** Add an optional chapter title to show a crisp Reddit-style story card at the start while the narrator reads the title, pauses cleanly, and then begins the chapter (auto-supports LTR & Arabic/RTL titles).
+- **Natural Paragraph Pauses & Exact Novel Punctuation:** Blank-line gaps between paragraphs automatically trigger clean narrator pauses (clearing captions while paused), and word timings align back onto your exact pasted text so colons, brackets, quotes, dashes, commas, and periods appear verbatim.
 - **Natural Free Narration (Edge TTS):** Curated list of ~49 top voices grouped across major languages (English, Arabic, Spanish, French, German, Japanese, Korean, Chinese, Portuguese, Italian, Russian, Turkish, Hindi, Hebrew, Persian, Urdu, Indonesian, Dutch, Polish) with instant voice preview, speed (`0.75x–1.50x`), and pitch (`-15Hz` to `+15Hz`) controls.
 - **Long-Chapter Sync (Zero Drift):** Automatically splits long chapters on paragraph/sentence boundaries, synthesizes chunks reliably with retries, measures exact audio chunk durations via `ffprobe`, and keeps captions locked in sync even across 30+ minute chapters.
 - **Auto Language & Right-to-Left (RTL) Captions:** Automatically detects Arabic, Hebrew, Persian, and Urdu scripts, applies proper BiDi run ordering in FFmpeg `libass`, switches Arabic text to bundled **Cairo Bold**, and highlights words smoothly **right-to-left** in both preview and export.

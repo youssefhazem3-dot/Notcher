@@ -22,6 +22,7 @@ router = APIRouter(tags=["system"])
 
 
 class SaveDialogRequest(BaseModel):
+    title: str = ""
     chapter_text: str = ""
 
 
@@ -77,7 +78,7 @@ async def dialog_open_video() -> OpenVideoDialogResponse:
 
 @router.post("/dialogs/save-mp4", response_model=DialogPathResponse)
 async def dialog_save_mp4(req: SaveDialogRequest) -> DialogPathResponse:
-    selected = await pick_save_mp4_path(req.chapter_text)
+    selected = await pick_save_mp4_path(req.title.strip() or req.chapter_text)
     if not selected:
         return DialogPathResponse(cancelled=True, path=None)
     return DialogPathResponse(cancelled=False, path=selected)

@@ -42,6 +42,7 @@ const DEFAULT_CAPTIONS: CaptionSettings = {
 
 export default function App() {
   const [health, setHealth] = useState<SystemHealth | null>(null);
+  const [chapterTitle, setChapterTitle] = useState("");
   const [chapterText, setChapterText] = useState("");
   const [activeTab, setActiveTab] = useState<ControlTab>("captions");
 
@@ -52,7 +53,10 @@ export default function App() {
   const [outputQuality, setOutputQuality] = useState<OutputQuality>("auto_1080p");
   const [aspectRatio, setAspectRatio] = useState<AspectPreset>("auto");
 
-  const detectedLang = useMemo(() => detectLanguage(chapterText), [chapterText]);
+  const detectedLang = useMemo(
+    () => detectLanguage(chapterText.trim() ? chapterText : chapterTitle),
+    [chapterText, chapterTitle]
+  );
 
   const [video, setVideo] = useState<VideoInfo | null>(null);
   const [pickingVideo, setPickingVideo] = useState(false);
@@ -162,7 +166,8 @@ export default function App() {
     setToastError(null);
     setPreviewVoiceState("loading");
     try {
-      const blob = await api.previewVoice(chapterText.slice(0, 600), voiceSettings);
+      const previewSource = chapterTitle.trim() || chapterText.slice(0, 600);
+      const blob = await api.previewVoice(previewSource, voiceSettings);
       const url = URL.createObjectURL(blob);
       audioUrlRef.current = url;
       const audio = new Audio(url);
@@ -175,7 +180,7 @@ export default function App() {
       stopVoicePreview();
       setToastError(err instanceof Error ? err.message : "Voice preview failed");
     }
-  }, [chapterText, previewVoiceState, stopVoicePreview, voiceSettings]);
+  }, [chapterText, chapterTitle, previewVoiceState, stopVoicePreview, voiceSettings]);
 
   const applyAttachedVideo = useCallback((info: VideoInfo) => {
     setVideo(info);
@@ -225,13 +230,14 @@ export default function App() {
     stopVoicePreview();
 
     try {
-      // Prompt native Windows Save As dialog on every render
-      const saveChoice = await api.saveMp4Dialog(chapterText);
+      // Prompt native Windows Save As dialog on every render (using title for filename when present)
+      const saveChoice = await api.saveMp4Dialog(chapterTitle, chapterText);
       if (saveChoice.cancelled || !saveChoice.path) {
         return;
       }
 
       const initialStatus = await api.startRender({
+        title: chapterTitle,
         text: chapterText,
         video_path: video.path,
         output_path: saveChoice.path,
@@ -268,7 +274,7 @@ export default function App() {
     } catch (err) {
       setToastError(err instanceof Error ? err.message : "Could not start render");
     }
-  }, [aspectRatio, captionSettings, chapterText, outputQuality, stopVoicePreview, video, voiceSettings]);
+  }, [aspectRatio, captionSettings, chapterText, chapterTitle, outputQuality, stopVoicePreview, video, voiceSettings]);
 
   const handleCancelRender = useCallback(async () => {
     if (!renderStatus?.job_id) return;
@@ -326,9 +332,11 @@ export default function App() {
         {/* Left Column */}
         <div className="col-span-5 min-h-0 flex flex-col gap-3">
           <ChapterEditor
+            title={chapterTitle}
             text={chapterText}
             speed={voiceSettings.speed}
             detectedLang={detectedLang}
+            onChangeTitle={setChapterTitle}
             onChange={setChapterText}
           />
 
@@ -399,6 +407,7 @@ export default function App() {
         {/* Right Column (~52% -> 7 cols) */}
         <div className="col-span-7 min-h-0 flex flex-col gap-3.5">
           <PreviewStage
+            chapterTitle={chapterTitle}
             chapterText={chapterText}
             detectedLang={detectedLang}
             video={video}

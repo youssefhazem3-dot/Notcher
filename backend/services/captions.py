@@ -28,6 +28,7 @@ class CaptionBatch:
     words: list[WordTiming]
     start: float
     end: float
+    paragraph_id: int = 0
 
 
 def hex_to_ass_color(hex_color: str, alpha: int = 0) -> str:
@@ -82,23 +83,47 @@ def group_words_into_batches(
     batches: list[CaptionBatch] = []
     buf: list[WordTiming] = []
 
+    sentence_endings = (
+        ".", "!", "?", "…",
+        '."', '!"', '?"',
+        ".”", "!”", "?”",
+        ".]", "!]", "?]",
+        ".)", "!)", "?)",
+        "؟", "。", "！", "？",
+    )
+    clause_endings = (",", ";", ":", "—", "–", "،", "؛", "、")
+
     for idx, w in enumerate(words):
+        # Never mix two different paragraphs in the same caption batch
+        if buf and w.paragraph_id != buf[-1].paragraph_id:
+            batches.append(
+                CaptionBatch(
+                    words=buf,
+                    start=buf[0].start,
+                    end=buf[-1].end,
+                    paragraph_id=buf[0].paragraph_id,
+                )
+            )
+            buf = []
+
         buf.append(w)
         text = w.text.strip()
-        is_sentence_end = text.endswith((".", "!", "?", "…", '."', '!"', '?"', "؟", "。", "！", "？"))
-        is_clause_pause = text.endswith((",", ";", ":", "—", "–", "،", "؛", "、"))
+        is_sentence_end = text.endswith(sentence_endings)
+        is_clause_pause = text.endswith(clause_endings)
 
-        # Check gap to next word (paragraph pause)
-        big_pause = False
+        next_is_new_para = False
+        narrator_pause = False
         if idx + 1 < len(words):
-            gap = words[idx + 1].start - w.end
-            if gap > 0.65:
-                big_pause = True
+            nxt = words[idx + 1]
+            if nxt.paragraph_id != w.paragraph_id:
+                next_is_new_para = True
+            elif (nxt.start - w.end) > 0.35:
+                narrator_pause = True
 
         should_break = False
-        if len(buf) >= target:
+        if next_is_new_para or narrator_pause:
             should_break = True
-        elif big_pause and len(buf) >= 1:
+        elif len(buf) >= target:
             should_break = True
         elif preset == "reading_block":
             if is_sentence_end and len(buf) >= max(4, target // 2):
@@ -110,16 +135,32 @@ def group_words_into_batches(
                 should_break = True
 
         if should_break:
-            batches.append(CaptionBatch(words=buf, start=buf[0].start, end=buf[-1].end))
+            batches.append(
+                CaptionBatch(
+                    words=buf,
+                    start=buf[0].start,
+                    end=buf[-1].end,
+                    paragraph_id=buf[0].paragraph_id,
+                )
+            )
             buf = []
 
     if buf:
-        batches.append(CaptionBatch(words=buf, start=buf[0].start, end=buf[-1].end))
+        batches.append(
+            CaptionBatch(
+                words=buf,
+                start=buf[0].start,
+                end=buf[-1].end,
+                paragraph_id=buf[0].paragraph_id,
+            )
+        )
 
-    # Eliminate tiny flicker gaps & prevent overlaps between consecutive batches
+    # Smooth ONLY tiny flicker gaps (<0.16s) inside the SAME paragraph.
+    # Never bridge paragraph pauses or narrator breaths so the screen clears cleanly while paused!
     for i in range(len(batches) - 1):
+        same_para = batches[i].paragraph_id == batches[i + 1].paragraph_id
         gap = batches[i + 1].start - batches[i].end
-        if 0 < gap <= 0.25:
+        if same_para and 0 < gap <= 0.16:
             batches[i].end = batches[i + 1].start
         elif batches[i].end > batches[i + 1].start:
             batches[i].end = batches[i + 1].start

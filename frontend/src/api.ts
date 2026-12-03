@@ -75,10 +75,10 @@ export const api = {
       method: "POST",
     }),
 
-  saveMp4Dialog: (chapterText: string) =>
+  saveMp4Dialog: (title: string, chapterText: string) =>
     jsonFetch<{ cancelled: boolean; path?: string }>("/api/dialogs/save-mp4", {
       method: "POST",
-      body: JSON.stringify({ chapter_text: chapterText }),
+      body: JSON.stringify({ title, chapter_text: chapterText }),
     }),
 
   uploadDroppedVideo: async (file: File): Promise<VideoInfo> => {
@@ -103,6 +103,7 @@ export const api = {
   thumbnailUrl: (videoPath: string) => `/api/media/thumbnail?path=${encodeURIComponent(videoPath)}`,
 
   startRender: (payload: {
+    title: string;
     text: string;
     video_path: string;
     output_path: string;

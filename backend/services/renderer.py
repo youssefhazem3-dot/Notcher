@@ -12,6 +12,7 @@ from typing import Optional
 from backend.models import RenderRequest, RenderStatus
 from backend.services.captions import write_ass_file
 from backend.services.ffmpeg_locator import FONTS_DIR, detect_best_encoder, find_ffmpeg
+from backend.services.title_card import render_reddit_title_card
 from backend.services.tts import tts_provider
 from backend.services.video_probe import compute_target_dimensions, probe_video_info
 
@@ -102,10 +103,12 @@ class RenderManager:
         target_w: int,
         target_h: int,
         use_qsv: bool,
+        title_card_path: Optional[Path] = None,
+        title_duration: float = 0.0,
     ) -> tuple[bool, str]:
         ass_escaped = escape_ffmpeg_filter_path(ass_file)
         fonts_escaped = escape_ffmpeg_filter_path(FONTS_DIR)
-        vf = (
+        base_vf = (
             f"scale={target_w}:{target_h}:force_original_aspect_ratio=increase:flags=lanczos,"
             f"crop={target_w}:{target_h},"
             f"ass='{ass_escaped}':fontsdir='{fonts_escaped}'"
@@ -134,37 +137,85 @@ class RenderManager:
                 "yuv420p",
             ]
 
-        cmd = [
-            ffmpeg,
-            "-y",
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-stream_loop",
-            "-1",
-            "-i",
-            str(bg_video),
-            "-i",
-            str(narration_audio),
-            "-map",
-            "0:v:0",
-            "-map",
-            "1:a:0",
-            "-shortest",
-            "-vf",
-            vf,
-            *video_codec_args,
-            "-c:a",
-            "aac",
-            "-b:a",
-            "192k",
-            "-movflags",
-            "+faststart",
-            "-progress",
-            "pipe:1",
-            "-nostats",
-            str(temp_mp4),
-        ]
+        if title_card_path and title_duration > 0:
+            fade_d = min(0.18, title_duration * 0.25)
+            fade_out_st = max(0.0, title_duration - fade_d)
+            card_loop_dur = title_duration + 0.15
+            filter_complex = (
+                f"[0:v]{base_vf}[base];"
+                f"[2:v]format=rgba,fade=t=in:st=0:d={fade_d:.3f}:alpha=1,"
+                f"fade=t=out:st={fade_out_st:.3f}:d={fade_d:.3f}:alpha=1[card];"
+                f"[base][card]overlay=0:0:eof_action=pass:enable='between(t,0,{title_duration:.3f})'[vout]"
+            )
+            cmd = [
+                ffmpeg,
+                "-y",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-stream_loop",
+                "-1",
+                "-i",
+                str(bg_video),
+                "-i",
+                str(narration_audio),
+                "-loop",
+                "1",
+                "-t",
+                f"{card_loop_dur:.3f}",
+                "-i",
+                str(title_card_path),
+                "-filter_complex",
+                filter_complex,
+                "-map",
+                "[vout]",
+                "-map",
+                "1:a:0",
+                "-shortest",
+                *video_codec_args,
+                "-c:a",
+                "aac",
+                "-b:a",
+                "192k",
+                "-movflags",
+                "+faststart",
+                "-progress",
+                "pipe:1",
+                "-nostats",
+                str(temp_mp4),
+            ]
+        else:
+            cmd = [
+                ffmpeg,
+                "-y",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-stream_loop",
+                "-1",
+                "-i",
+                str(bg_video),
+                "-i",
+                str(narration_audio),
+                "-map",
+                "0:v:0",
+                "-map",
+                "1:a:0",
+                "-shortest",
+                "-vf",
+                base_vf,
+                *video_codec_args,
+                "-c:a",
+                "aac",
+                "-b:a",
+                "192k",
+                "-movflags",
+                "+faststart",
+                "-progress",
+                "pipe:1",
+                "-nostats",
+                str(temp_mp4),
+            ]
 
         creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         proc = await asyncio.create_subprocess_exec(
@@ -241,6 +292,7 @@ class RenderManager:
                 text=req.text,
                 settings=req.voice,
                 work_dir=work_dir,
+                title=req.title,
                 on_progress=on_tts_progress,
                 cancel_event=job.cancel_event,
             )
@@ -268,6 +320,17 @@ class RenderManager:
                 req.text,
             )
 
+            title_card_path: Optional[Path] = None
+            if req.title.strip() and synth.title_duration > 0:
+                title_card_path = work_dir / "title_card.png"
+                await asyncio.to_thread(
+                    render_reddit_title_card,
+                    req.title,
+                    target_w,
+                    target_h,
+                    title_card_path,
+                )
+
             encoder = detect_best_encoder()
             temp_mp4 = work_dir / "render_part.mp4"
             self._emit(
@@ -288,6 +351,8 @@ class RenderManager:
                 target_w=target_w,
                 target_h=target_h,
                 use_qsv=encoder.hardware,
+                title_card_path=title_card_path,
+                title_duration=synth.title_duration,
             )
 
             # Seamless fallback to CPU libx264 if hardware encoder fails on unusual source format
@@ -309,6 +374,8 @@ class RenderManager:
                     target_w=target_w,
                     target_h=target_h,
                     use_qsv=False,
+                    title_card_path=title_card_path,
+                    title_duration=synth.title_duration,
                 )
 
             if not ok:

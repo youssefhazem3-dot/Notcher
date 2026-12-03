@@ -1,11 +1,12 @@
 import { Film, Loader2, Pause, Play, Square, Upload } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../api";
-import type { DetectedLanguage } from "../language";
+import { detectLanguage, type DetectedLanguage } from "../language";
 import type { AspectPreset, CaptionSettings, OutputQuality, VideoInfo, VoiceSettings } from "../types";
 import { computeOutputSpec } from "./BackgroundTab";
 
 interface PreviewStageProps {
+  chapterTitle: string;
   chapterText: string;
   detectedLang: DetectedLanguage;
   video: VideoInfo | null;
@@ -24,28 +25,84 @@ interface PreviewStageProps {
 const SAMPLE_TEXT =
   "He stepped into the silent hall, where pale moonlight filtered through shattered stained glass and pooled across the obsidian floor.";
 
-function buildPreviewBatches(text: string, wordsPerChunk: number): string[][] {
-  const source = text.trim() || SAMPLE_TEXT;
-  const words = source.split(/\s+/).filter(Boolean).slice(0, 64);
-  if (words.length === 0) return [["Notcher"]];
+const WORD_CORE_RE = /[\p{L}\p{N}]/u;
 
-  const target = Math.max(1, wordsPerChunk);
-  const batches: string[][] = [];
-  let buf: string[] = [];
-
-  for (const w of words) {
-    buf.push(w);
-    const endsSentence = /[.!?…؟。！？]["']?$/.test(w);
-    if (buf.length >= target || (endsSentence && buf.length >= Math.max(2, Math.floor(target / 2)))) {
-      batches.push(buf);
-      buf = [];
+function tokenizePreservingPunctuation(paragraph: string): string[] {
+  const raw = paragraph.trim().split(/\s+/).filter(Boolean);
+  const merged: string[] = [];
+  let pendingPrefix = "";
+  for (const tok of raw) {
+    if (!WORD_CORE_RE.test(tok)) {
+      if (merged.length > 0) {
+        merged[merged.length - 1] = `${merged[merged.length - 1]} ${tok}`;
+      } else {
+        pendingPrefix = pendingPrefix ? `${pendingPrefix} ${tok}` : tok;
+      }
+    } else if (pendingPrefix) {
+      merged.push(`${pendingPrefix} ${tok}`);
+      pendingPrefix = "";
+    } else {
+      merged.push(tok);
     }
   }
-  if (buf.length > 0) batches.push(buf);
-  return batches;
+  if (pendingPrefix) {
+    if (merged.length > 0) merged[merged.length - 1] = `${merged[merged.length - 1]} ${pendingPrefix}`;
+    else merged.push(pendingPrefix);
+  }
+  return merged;
+}
+
+interface PreviewStep {
+  batch: string[];
+  activeIdx: number; // -1 means clean pause frame (no captions shown!)
+}
+
+function buildPreviewSteps(text: string, wordsPerChunk: number): PreviewStep[] {
+  const source = text.trim() || SAMPLE_TEXT;
+  const paragraphs = source
+    .replace(/\r\n/g, "\n")
+    .split(/\n[ \t]*\n+/)
+    .map((p) => p.replace(/\s*\n\s*/g, " ").trim())
+    .filter(Boolean);
+
+  const target = Math.max(1, wordsPerChunk);
+  const steps: PreviewStep[] = [];
+  let totalWordsUsed = 0;
+
+  for (let pIdx = 0; pIdx < paragraphs.length && totalWordsUsed < 64; pIdx++) {
+    const tokens = tokenizePreservingPunctuation(paragraphs[pIdx]).slice(0, 64 - totalWordsUsed);
+    totalWordsUsed += tokens.length;
+
+    const paraBatches: string[][] = [];
+    let buf: string[] = [];
+    for (const w of tokens) {
+      buf.push(w);
+      const endsSentence = /[.!?…؟。！？]["'”\])]*$/.test(w);
+      if (buf.length >= target || (endsSentence && buf.length >= Math.max(2, Math.floor(target / 2)))) {
+        paraBatches.push(buf);
+        buf = [];
+      }
+    }
+    if (buf.length > 0) paraBatches.push(buf);
+
+    for (const b of paraBatches) {
+      for (let i = 0; i < b.length; i++) {
+        steps.push({ batch: b, activeIdx: i });
+      }
+    }
+
+    // Show clean blank pause frames between paragraphs (matching exported narrator pause!)
+    if (pIdx < paragraphs.length - 1 && totalWordsUsed < 64) {
+      steps.push({ batch: [], activeIdx: -1 });
+      steps.push({ batch: [], activeIdx: -1 });
+    }
+  }
+
+  return steps.length > 0 ? steps : [{ batch: ["Notcher"], activeIdx: 0 }];
 }
 
 export function PreviewStage({
+  chapterTitle,
   chapterText,
   detectedLang,
   video,
@@ -65,7 +122,18 @@ export function PreviewStage({
   const [stageSize, setStageSize] = useState({ w: 600, h: 360 });
   const [dragOver, setDragOver] = useState(false);
   const [animateCaptions, setAnimateCaptions] = useState(true);
+  const [previewMode, setPreviewMode] = useState<"captions" | "title">("captions");
   const [tick, setTick] = useState(0);
+
+  const hasTitle = chapterTitle.trim().length > 0;
+  const titleLang = useMemo(() => detectLanguage(chapterTitle), [chapterTitle]);
+
+  // If title gets cleared while viewing Title Card, switch back to Captions automatically
+  useEffect(() => {
+    if (!hasTitle && previewMode === "title") {
+      setPreviewMode("captions");
+    }
+  }, [hasTitle, previewMode]);
 
   useEffect(() => {
     const vid = videoRef.current;
@@ -90,39 +158,25 @@ export function PreviewStage({
     return () => ro.disconnect();
   }, []);
 
-  const batches = useMemo(
-    () => buildPreviewBatches(chapterText, captions.words_per_chunk),
+  const steps = useMemo(
+    () => buildPreviewSteps(chapterText, captions.words_per_chunk),
     [chapterText, captions.words_per_chunk]
-  );
-
-  const totalWordSteps = useMemo(
-    () => batches.reduce((acc, b) => acc + b.length, 0),
-    [batches]
   );
 
   useEffect(() => {
     setTick(0);
-  }, [batches]);
+  }, [steps]);
 
   useEffect(() => {
-    if (!animateCaptions || totalWordSteps <= 1) return;
+    if (!animateCaptions || steps.length <= 1) return;
     const msPerWord = Math.max(180, Math.round(370 / Math.max(0.75, voiceSettings.speed)));
     const id = window.setInterval(() => {
-      setTick((prev) => (prev + 1) % totalWordSteps);
+      setTick((prev) => (prev + 1) % steps.length);
     }, msPerWord);
     return () => window.clearInterval(id);
-  }, [animateCaptions, totalWordSteps, voiceSettings.speed]);
+  }, [animateCaptions, steps.length, voiceSettings.speed]);
 
-  const { activeBatch, activeWordIdx } = useMemo(() => {
-    let cursor = 0;
-    for (const batch of batches) {
-      if (tick < cursor + batch.length) {
-        return { activeBatch: batch, activeWordIdx: tick - cursor };
-      }
-      cursor += batch.length;
-    }
-    return { activeBatch: batches[0] || [], activeWordIdx: 0 };
-  }, [batches, tick]);
+  const currentStep = steps[tick % steps.length] || { batch: [], activeIdx: -1 };
 
   const spec = computeOutputSpec(video, outputQuality, aspectRatio);
   const maxW = Math.max(180, stageSize.w - 28);
@@ -166,6 +220,17 @@ export function PreviewStage({
 
   const applyUpper =
     captions.uppercase && !detectedLang.rtl && detectedLang.script === "latin";
+
+  // Reddit card proportional width matching backend title_card.py
+  const cardWidthPct =
+    spec.orientation === "portrait" ? 86 : spec.orientation === "landscape" ? 56 : 76;
+  const cardWidthPx = frameW * (cardWidthPct / 100);
+  const cardTitlePx = Math.max(
+    10,
+    cardWidthPx *
+      0.052 *
+      (chapterTitle.length > 95 ? 0.82 : chapterTitle.length > 55 ? 0.9 : 1.0)
+  );
 
   const handleDrop = (e: React.DragEvent) => {
     e.preventDefault();
@@ -234,64 +299,180 @@ export function PreviewStage({
             </button>
           )}
 
-          {/* Live Caption Preview Overlay (Auto-RTL aware!) */}
-          <div
-            dir={detectedLang.rtl ? "rtl" : "ltr"}
-            style={{
-              top: `${captions.vertical_position}%`,
-              left: `${marginPct}%`,
-              right: `${marginPct}%`,
-              transform: "translateY(-50%)",
-            }}
-            className="absolute pointer-events-none flex justify-center text-center"
-          >
-            <div
-              dir={detectedLang.rtl ? "rtl" : "ltr"}
-              style={{
-                fontFamily: `"${activeFont}", "Montserrat ExtraBold", sans-serif`,
-                fontWeight: activeFont === "Bebas Neue" ? 400 : 700,
-                fontSize: `${previewFontPx}px`,
-                lineHeight: detectedLang.script === "arabic" ? 1.38 : 1.24,
-                padding: captions.backdrop
-                  ? `${Math.max(4, previewFontPx * 0.28)}px ${Math.max(8, previewFontPx * 0.48)}px`
-                  : "0px",
-                backgroundColor: captions.backdrop ? "rgba(16, 16, 18, 0.64)" : "transparent",
-                borderRadius: captions.backdrop ? `${Math.max(6, previewFontPx * 0.28)}px` : "0px",
-                border: captions.backdrop ? "1px solid rgba(255,255,255,0.08)" : "none",
-                backdropFilter: captions.backdrop ? "blur(4px)" : "none",
-                textShadow: captions.backdrop
-                  ? "0 1px 4px rgba(0,0,0,0.65)"
-                  : textOutlineShadow,
-              }}
-              className="max-w-full break-words transition-all duration-100"
-            >
-              {activeBatch.map((word, idx) => {
-                const isActive =
-                  captions.preset !== "clean_batch" && idx === activeWordIdx;
-                const displayWord = applyUpper ? word.toUpperCase() : word;
-                return (
-                  <span
-                    key={`${idx}-${word}`}
+          {/* Overlay: either Live Reddit Title Card OR Live Captions */}
+          {previewMode === "title" && hasTitle ? (
+            <div className="absolute inset-0 pointer-events-none flex items-center justify-center">
+              <div
+                dir={titleLang.rtl ? "rtl" : "ltr"}
+                style={{
+                  width: `${cardWidthPct}%`,
+                  padding: `${Math.max(8, cardWidthPx * 0.048)}px ${Math.max(10, cardWidthPx * 0.055)}px`,
+                  borderRadius: `${Math.max(8, cardWidthPx * 0.042)}px`,
+                }}
+                className="bg-white/98 text-slate-900 shadow-[0_14px_38px_rgba(0,0,0,0.55)] border border-zinc-200"
+              >
+                {/* Reddit Card Header */}
+                <div className="flex items-center gap-2 mb-2">
+                  <div
                     style={{
-                      color: isActive ? captions.highlight_color : captions.text_color,
-                      display: "inline-block",
-                      transform:
-                        isActive &&
-                        captions.preset === "karaoke" &&
-                        !captions.backdrop &&
-                        !detectedLang.rtl
-                          ? "scale(1.06)"
-                          : "scale(1)",
-                      transition: "color 80ms ease, transform 80ms ease",
+                      width: `${Math.max(20, cardWidthPx * 0.095)}px`,
+                      height: `${Math.max(20, cardWidthPx * 0.095)}px`,
                     }}
-                    className="mx-[0.14em]"
+                    className="rounded-full bg-[#FF4500] shrink-0 flex items-center justify-center"
                   >
-                    {displayWord}
-                  </span>
-                );
-              })}
+                    <svg viewBox="0 0 24 24" className="w-[62%] h-[62%]" fill="white">
+                      <circle cx="12" cy="14" r="6" />
+                      <circle cx="6.2" cy="12.5" r="1.8" />
+                      <circle cx="17.8" cy="12.5" r="1.8" />
+                      <line x1="12" y1="8" x2="14.5" y2="4.5" stroke="white" strokeWidth="1.6" />
+                      <circle cx="15" cy="4.2" r="1.5" />
+                      <circle cx="9.8" cy="13.8" r="1.15" fill="#FF4500" />
+                      <circle cx="14.2" cy="13.8" r="1.15" fill="#FF4500" />
+                    </svg>
+                  </div>
+                  <div className="min-w-0">
+                    <div
+                      style={{ fontSize: `${Math.max(9, cardWidthPx * 0.036)}px` }}
+                      className="font-bold text-slate-900 leading-tight flex items-center gap-1"
+                    >
+                      <span>Notcher</span>
+                      <span className="inline-flex items-center justify-center w-3 h-3 rounded-full bg-sky-500 text-white text-[8px]">
+                        ✓
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-1 mt-0.5">
+                      {["#F59E0B", "#38BDF8", "#F43F5E", "#10B981", "#A855F7"].map((c) => (
+                        <span
+                          key={c}
+                          className="rounded-full inline-block"
+                          style={{
+                            backgroundColor: c,
+                            width: `${Math.max(5, cardWidthPx * 0.022)}px`,
+                            height: `${Math.max(5, cardWidthPx * 0.022)}px`,
+                          }}
+                        />
+                      ))}
+                    </div>
+                  </div>
+                </div>
+
+                {/* Bold Title */}
+                <div
+                  style={{
+                    fontFamily:
+                      titleLang.script === "arabic"
+                        ? '"Cairo", sans-serif'
+                        : '"Inter", sans-serif',
+                    fontSize: `${cardTitlePx}px`,
+                    lineHeight: titleLang.script === "arabic" ? 1.42 : 1.3,
+                  }}
+                  className="font-bold text-slate-900 break-words my-1.5"
+                >
+                  {chapterTitle.trim()}
+                </div>
+
+                {/* Engagement Footer */}
+                <div
+                  style={{ fontSize: `${Math.max(8, cardWidthPx * 0.031)}px` }}
+                  className="mt-2 flex items-center justify-between text-slate-500 font-semibold"
+                >
+                  <div className="flex items-center gap-3">
+                    <span>▲ 99+</span>
+                    <span>💬 99+</span>
+                  </div>
+                  <span>Share</span>
+                </div>
+              </div>
             </div>
-          </div>
+          ) : (
+            currentStep.batch.length > 0 && (
+              <div
+                dir={detectedLang.rtl ? "rtl" : "ltr"}
+                style={{
+                  top: `${captions.vertical_position}%`,
+                  left: `${marginPct}%`,
+                  right: `${marginPct}%`,
+                  transform: "translateY(-50%)",
+                }}
+                className="absolute pointer-events-none flex justify-center text-center"
+              >
+                <div
+                  dir={detectedLang.rtl ? "rtl" : "ltr"}
+                  style={{
+                    fontFamily: `"${activeFont}", "Montserrat ExtraBold", sans-serif`,
+                    fontWeight: activeFont === "Bebas Neue" ? 400 : 700,
+                    fontSize: `${previewFontPx}px`,
+                    lineHeight: detectedLang.script === "arabic" ? 1.38 : 1.24,
+                    padding: captions.backdrop
+                      ? `${Math.max(4, previewFontPx * 0.28)}px ${Math.max(8, previewFontPx * 0.48)}px`
+                      : "0px",
+                    backgroundColor: captions.backdrop ? "rgba(16, 16, 18, 0.64)" : "transparent",
+                    borderRadius: captions.backdrop ? `${Math.max(6, previewFontPx * 0.28)}px` : "0px",
+                    border: captions.backdrop ? "1px solid rgba(255,255,255,0.08)" : "none",
+                    backdropFilter: captions.backdrop ? "blur(4px)" : "none",
+                    textShadow: captions.backdrop
+                      ? "0 1px 4px rgba(0,0,0,0.65)"
+                      : textOutlineShadow,
+                  }}
+                  className="max-w-full break-words transition-all duration-100"
+                >
+                  {currentStep.batch.map((word, idx) => {
+                    const isActive =
+                      captions.preset !== "clean_batch" && idx === currentStep.activeIdx;
+                    const displayWord = applyUpper ? word.toUpperCase() : word;
+                    return (
+                      <span
+                        key={`${idx}-${word}`}
+                        style={{
+                          color: isActive ? captions.highlight_color : captions.text_color,
+                          display: "inline-block",
+                          transform:
+                            isActive &&
+                            captions.preset === "karaoke" &&
+                            !captions.backdrop &&
+                            !detectedLang.rtl
+                              ? "scale(1.06)"
+                              : "scale(1)",
+                          transition: "color 80ms ease, transform 80ms ease",
+                        }}
+                        className="mx-[0.14em]"
+                      >
+                        {displayWord}
+                      </span>
+                    );
+                  })}
+                </div>
+              </div>
+            )
+          )}
+
+          {/* Top-left Title Card / Captions preview toggle when title is entered */}
+          {hasTitle && (
+            <div className="absolute top-2.5 left-2.5 p-0.5 rounded-full bg-black/60 border border-white/10 backdrop-blur-sm inline-flex items-center text-[11px]">
+              <button
+                type="button"
+                onClick={() => setPreviewMode("title")}
+                className={`px-2.5 py-0.5 rounded-full font-medium transition-colors cursor-pointer ${
+                  previewMode === "title"
+                    ? "bg-amber-500 text-[#0E0E10]"
+                    : "text-zinc-300 hover:text-white"
+                }`}
+              >
+                Title Card
+              </button>
+              <button
+                type="button"
+                onClick={() => setPreviewMode("captions")}
+                className={`px-2.5 py-0.5 rounded-full font-medium transition-colors cursor-pointer ${
+                  previewMode === "captions"
+                    ? "bg-amber-500 text-[#0E0E10]"
+                    : "text-zinc-300 hover:text-white"
+                }`}
+              >
+                Captions
+              </button>
+            </div>
+          )}
 
           {/* Subtle live preview play/pause pill (pauses both video & captions) */}
           <button
