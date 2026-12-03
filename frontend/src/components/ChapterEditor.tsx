@@ -1,5 +1,5 @@
 import { X } from "lucide-react";
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef } from "react";
+import { useMemo, useRef, useState } from "react";
 import { detectLanguage, type DetectedLanguage } from "../language";
 
 interface ChapterEditorProps {
@@ -30,8 +30,8 @@ export function ChapterEditor({
   onChangeTitle,
   onChange,
 }: ChapterEditorProps) {
-  const scrollBoxRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const [overScrollbar, setOverScrollbar] = useState(false);
 
   const titleLang = useMemo(() => detectLanguage(title), [title]);
   const paragraphs = useMemo(
@@ -50,31 +50,43 @@ export function ChapterEditor({
   const pauseCount = Math.max(0, paragraphs.length - 1) + (title.trim() ? 1 : 0);
   const est = formatEstDuration(totalWords, pauseCount, speed);
 
-  // Auto-grow inner textarea so the outer container owns the scrollbar cleanly.
-  // Preserves outer scroll position and forces textarea.scrollTop = 0 so Chromium never traps
-  // a hidden internal scroll offset on huge 6,000+ word chapters!
-  const syncTextareaHeight = useCallback(() => {
-    const el = textareaRef.current;
-    const box = scrollBoxRef.current;
-    if (!el) return;
-    const savedScroll = box ? box.scrollTop : 0;
-    el.style.height = "0px";
-    el.style.height = `${Math.max(el.scrollHeight + 24, 96)}px`;
-    if (el.scrollTop !== 0) el.scrollTop = 0;
-    if (box) box.scrollTop = savedScroll;
-  }, []);
+  const handleMouseMove = (e: React.MouseEvent<HTMLTextAreaElement>) => {
+    const el = e.currentTarget;
+    const scrollbarW = el.offsetWidth - el.clientWidth;
+    if (scrollbarW <= 0) {
+      if (overScrollbar) setOverScrollbar(false);
+      return;
+    }
+    const rect = el.getBoundingClientRect();
+    const x = e.clientX - rect.left;
+    // Detect exact scrollbar gutter (right edge for LTR, left edge for RTL)
+    const isOver = detectedLang.rtl
+      ? x <= scrollbarW + 2
+      : x >= el.clientWidth - 2;
+    if (isOver !== overScrollbar) {
+      setOverScrollbar(isOver);
+    }
+  };
 
-  useLayoutEffect(() => {
-    syncTextareaHeight();
-  }, [text, syncTextareaHeight]);
-
-  useEffect(() => {
-    const box = scrollBoxRef.current;
-    if (!box) return;
-    const ro = new ResizeObserver(() => syncTextareaHeight());
-    ro.observe(box);
-    return () => ro.disconnect();
-  }, [syncTextareaHeight]);
+  const handlePaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    const raw = e.clipboardData?.getData("text/plain");
+    if (raw == null) return;
+    e.preventDefault();
+    // Strip any stray NUL bytes from web-copied chapters so paste never truncates mid-chapter
+    const clean = raw.replace(/\u0000/g, "");
+    const el = e.currentTarget;
+    const start = el.selectionStart ?? text.length;
+    const end = el.selectionEnd ?? text.length;
+    const next = text.slice(0, start) + clean + text.slice(end);
+    onChange(next);
+    const caretPos = start + clean.length;
+    window.requestAnimationFrame(() => {
+      if (textareaRef.current) {
+        textareaRef.current.selectionStart = caretPos;
+        textareaRef.current.selectionEnd = caretPos;
+      }
+    });
+  };
 
   return (
     <section className="flex-1 min-h-[160px] bg-[#18181B] border border-zinc-800/90 rounded-2xl p-3.5 flex flex-col">
@@ -137,42 +149,31 @@ export function ChapterEditor({
         )}
       </div>
 
-      {/* Scrollable outer wrapper owns the scrollbar with standard arrow cursor */}
-      <div
-        ref={scrollBoxRef}
-        onClick={(e) => {
-          if (e.target === e.currentTarget) {
-            textareaRef.current?.focus();
-          }
+      {/* Native full-height scrollable textarea (no Chromium 32k px ceiling, instant arrow cursor on scrollbar) */}
+      <textarea
+        ref={textareaRef}
+        value={text}
+        onChange={(e) => onChange(e.target.value)}
+        onPaste={handlePaste}
+        onMouseMove={handleMouseMove}
+        onMouseLeave={() => {
+          if (overScrollbar) setOverScrollbar(false);
         }}
-        className="flex-1 min-h-0 overflow-y-auto cursor-default pr-2"
-      >
-        <textarea
-          ref={textareaRef}
-          value={text}
-          onChange={(e) => onChange(e.target.value)}
-          onScroll={(e) => {
-            if (e.currentTarget.scrollTop !== 0) {
-              const box = scrollBoxRef.current;
-              if (box) box.scrollTop += e.currentTarget.scrollTop;
-              e.currentTarget.scrollTop = 0;
-            }
-          }}
-          dir={detectedLang.rtl ? "rtl" : "ltr"}
-          placeholder="Paste your novel chapter here...&#10;&#10;Leave a blank line between paragraphs to add a natural narrator pause (captions hide cleanly during pauses)."
-          spellCheck={false}
-          autoComplete="off"
-          autoCorrect="off"
-          autoCapitalize="off"
-          data-ms-editor="false"
-          style={
-            detectedLang.script === "arabic"
-              ? { fontFamily: '"Cairo", "Segoe UI", sans-serif' }
-              : undefined
-          }
-          className="block w-full resize-none overflow-hidden bg-transparent text-[14px] leading-[1.65] text-zinc-100 placeholder:text-zinc-500 focus:outline-none cursor-text"
-        />
-      </div>
+        dir={detectedLang.rtl ? "rtl" : "ltr"}
+        placeholder="Paste your novel chapter here...&#10;&#10;Leave a blank line between paragraphs to add a natural narrator pause (captions hide cleanly during pauses)."
+        spellCheck={false}
+        autoComplete="off"
+        autoCorrect="off"
+        autoCapitalize="off"
+        data-ms-editor="false"
+        style={{
+          cursor: overScrollbar ? "default" : "text",
+          ...(detectedLang.script === "arabic"
+            ? { fontFamily: '"Cairo", "Segoe UI", sans-serif' }
+            : {}),
+        }}
+        className="flex-1 min-h-0 w-full resize-none overflow-y-auto bg-transparent text-[14px] leading-[1.65] text-zinc-100 placeholder:text-zinc-500 focus:outline-none pr-2"
+      />
 
       <div className="pt-2 mt-1 border-t border-zinc-800/70 flex items-center justify-between text-xs text-zinc-400">
         <span className="text-zinc-500 truncate">
