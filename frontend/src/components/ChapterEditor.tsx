@@ -1,5 +1,5 @@
 import { X } from "lucide-react";
-import { useLayoutEffect, useMemo, useRef } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef } from "react";
 import { detectLanguage, type DetectedLanguage } from "../language";
 
 interface ChapterEditorProps {
@@ -30,6 +30,7 @@ export function ChapterEditor({
   onChangeTitle,
   onChange,
 }: ChapterEditorProps) {
+  const scrollBoxRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
 
   const titleLang = useMemo(() => detectLanguage(title), [title]);
@@ -49,14 +50,31 @@ export function ChapterEditor({
   const pauseCount = Math.max(0, paragraphs.length - 1) + (title.trim() ? 1 : 0);
   const est = formatEstDuration(totalWords, pauseCount, speed);
 
-  // Auto-grow inner textarea so the outer container owns the scrollbar.
-  // That guarantees the mouse cursor cleanly switches from I-beam to arrow pointer over the scrollbar!
-  useLayoutEffect(() => {
+  // Auto-grow inner textarea so the outer container owns the scrollbar cleanly.
+  // Preserves outer scroll position and forces textarea.scrollTop = 0 so Chromium never traps
+  // a hidden internal scroll offset on huge 6,000+ word chapters!
+  const syncTextareaHeight = useCallback(() => {
     const el = textareaRef.current;
+    const box = scrollBoxRef.current;
     if (!el) return;
-    el.style.height = "auto";
-    el.style.height = `${Math.max(el.scrollHeight, 96)}px`;
-  }, [text]);
+    const savedScroll = box ? box.scrollTop : 0;
+    el.style.height = "0px";
+    el.style.height = `${Math.max(el.scrollHeight + 24, 96)}px`;
+    if (el.scrollTop !== 0) el.scrollTop = 0;
+    if (box) box.scrollTop = savedScroll;
+  }, []);
+
+  useLayoutEffect(() => {
+    syncTextareaHeight();
+  }, [text, syncTextareaHeight]);
+
+  useEffect(() => {
+    const box = scrollBoxRef.current;
+    if (!box) return;
+    const ro = new ResizeObserver(() => syncTextareaHeight());
+    ro.observe(box);
+    return () => ro.disconnect();
+  }, [syncTextareaHeight]);
 
   return (
     <section className="flex-1 min-h-[160px] bg-[#18181B] border border-zinc-800/90 rounded-2xl p-3.5 flex flex-col">
@@ -121,6 +139,7 @@ export function ChapterEditor({
 
       {/* Scrollable outer wrapper owns the scrollbar with standard arrow cursor */}
       <div
+        ref={scrollBoxRef}
         onClick={(e) => {
           if (e.target === e.currentTarget) {
             textareaRef.current?.focus();
@@ -132,6 +151,13 @@ export function ChapterEditor({
           ref={textareaRef}
           value={text}
           onChange={(e) => onChange(e.target.value)}
+          onScroll={(e) => {
+            if (e.currentTarget.scrollTop !== 0) {
+              const box = scrollBoxRef.current;
+              if (box) box.scrollTop += e.currentTarget.scrollTop;
+              e.currentTarget.scrollTop = 0;
+            }
+          }}
           dir={detectedLang.rtl ? "rtl" : "ltr"}
           placeholder="Paste your novel chapter here...&#10;&#10;Leave a blank line between paragraphs to add a natural narrator pause (captions hide cleanly during pauses)."
           spellCheck={false}
