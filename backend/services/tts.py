@@ -18,6 +18,7 @@ from backend.services.video_probe import probe_audio_duration
 
 TITLE_PAUSE_SECONDS = 0.75
 PARAGRAPH_PAUSE_SECONDS = 0.65
+SCENE_BREAK_PAUSE_SECONDS = 1.15
 
 
 @dataclass
@@ -197,10 +198,26 @@ def split_text_for_tts(text: str, max_chars: int = 1800) -> list[str]:
     return chunks
 
 
+_ORNAMENT_RE = re.compile(r"[△▲▽▼※★☆◆◇■□●○•·▪▫═─━┃┄┅┆┇┈┉┊┋~^*_=+|<>]+")
+
+
+def _has_speakable_text(text: str) -> bool:
+    """True only if text contains at least one letter or digit a TTS engine can speak."""
+    return any(ch.isalnum() for ch in text)
+
+
+def _prepare_tts_input(text: str) -> str:
+    """Clean ornamental symbols only for TTS speech while captions still align to original text."""
+    cleaned = _ORNAMENT_RE.sub(" ", text)
+    cleaned = re.sub(r"[—–\-]{2,}", " ", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned
+
+
 def _build_segments(text: str, title: str = "", max_chars: int = 1800) -> list[_TTSSegment]:
     segments: list[_TTSSegment] = []
     clean_title = " ".join((title or "").strip().split())
-    if clean_title:
+    if clean_title and _has_speakable_text(clean_title):
         segments.append(
             _TTSSegment(
                 text=clean_title,
@@ -210,13 +227,26 @@ def _build_segments(text: str, title: str = "", max_chars: int = 1800) -> list[_
             )
         )
 
-    paragraphs = split_into_paragraphs(text)
-    for p_idx, para in enumerate(paragraphs):
+    raw_paragraphs = split_into_paragraphs(text)
+    # Filter out pure decorative scene-break dividers (e.g. "△▼△▼△▼△", "***", "---", "※ ※ ※", "[……]")
+    # and convert them into a longer scene-break pause on the preceding paragraph!
+    speakable_paras: list[tuple[str, float]] = []
+    for para in raw_paragraphs:
+        if not _has_speakable_text(_prepare_tts_input(para)):
+            if speakable_paras:
+                prev_text, _ = speakable_paras[-1]
+                speakable_paras[-1] = (prev_text, SCENE_BREAK_PAUSE_SECONDS)
+            continue
+        speakable_paras.append((para, PARAGRAPH_PAUSE_SECONDS))
+
+    for p_idx, (para, para_pause) in enumerate(speakable_paras):
         sub_parts = _split_long_paragraph(para, max_chars=max_chars)
-        is_last_para = p_idx == len(paragraphs) - 1
+        is_last_para = p_idx == len(speakable_paras) - 1
         for s_idx, sub in enumerate(sub_parts):
+            if not _has_speakable_text(_prepare_tts_input(sub)):
+                continue
             is_last_sub = s_idx == len(sub_parts) - 1
-            pause = 0.0 if (not is_last_sub or is_last_para) else PARAGRAPH_PAUSE_SECONDS
+            pause = 0.0 if (not is_last_sub or is_last_para) else para_pause
             segments.append(
                 _TTSSegment(
                     text=sub,
@@ -536,13 +566,25 @@ class EdgeTTSProvider(TTSProvider):
         paragraph_id: int = 0,
         cancel_event: Optional[asyncio.Event] = None,
     ) -> tuple[list[WordTiming], float]:
+        tts_text = _prepare_tts_input(chunk_text)
+        if not _has_speakable_text(tts_text):
+            return [], 0.0
+
         last_err: Optional[Exception] = None
-        for attempt in range(3):
+        for attempt in range(4):
             if cancel_event and cancel_event.is_set():
                 raise asyncio.CancelledError("Render cancelled during TTS.")
             try:
+                # On retry after empty audio, fall back to alphanumeric+basic punctuation only
+                send_text = tts_text
+                if attempt >= 2:
+                    send_text = re.sub(r"[^\w\s.,!?'\u0600-\u06FF\u0590-\u05FF\u3040-\u30FF\u4E00-\u9FFF\uAC00-\uD7AF]+", " ", tts_text)
+                    send_text = re.sub(r"\s+", " ", send_text).strip()
+                    if not _has_speakable_text(send_text):
+                        return [], 0.0
+
                 comm = edge_tts.Communicate(
-                    chunk_text,
+                    send_text,
                     voice=settings.voice,
                     rate=format_rate(settings.speed),
                     pitch=format_pitch(settings.pitch),
@@ -550,6 +592,7 @@ class EdgeTTSProvider(TTSProvider):
                 )
                 word_events: list[WordTiming] = []
                 sentence_events: list[WordTiming] = []
+                audio_bytes_written = 0
                 with out_mp3.open("wb") as f:
                     async for msg in comm.stream():
                         if cancel_event and cancel_event.is_set():
@@ -557,6 +600,7 @@ class EdgeTTSProvider(TTSProvider):
                         mtype = msg.get("type")
                         if mtype == "audio":
                             f.write(msg["data"])
+                            audio_bytes_written += len(msg["data"])
                         elif mtype == "WordBoundary":
                             start_s = msg["offset"] / 10_000_000.0
                             dur_s = msg["duration"] / 10_000_000.0
@@ -577,6 +621,9 @@ class EdgeTTSProvider(TTSProvider):
                             if txt:
                                 sentence_events.extend(interpolate_sentence_words(txt, start_s, dur_s))
 
+                if audio_bytes_written == 0:
+                    raise RuntimeError("No audio bytes received from Edge TTS")
+
                 chunk_dur = probe_audio_duration(str(out_mp3))
                 raw_timings = word_events if word_events else sentence_events
                 if chunk_dur <= 0 and raw_timings:
@@ -593,9 +640,13 @@ class EdgeTTSProvider(TTSProvider):
                 raise
             except Exception as exc:
                 last_err = exc
-                if attempt < 2:
-                    await asyncio.sleep(1.0 * (attempt + 1))
-        raise RuntimeError(f"Edge TTS failed after 3 attempts: {last_err}")
+                if attempt < 3:
+                    await asyncio.sleep(1.2 * (attempt + 1))
+
+        # If a short soundless/weird fragment still yields no audio, skip cleanly rather than failing the whole chapter
+        if len(tts_text) <= 24 and "without sending any audio" in str(last_err).lower():
+            return [], 0.0
+        raise RuntimeError(f"Edge TTS failed after 4 attempts: {last_err}")
 
     async def synthesize_chapter(
         self,
@@ -608,14 +659,14 @@ class EdgeTTSProvider(TTSProvider):
     ) -> SynthesisResult:
         segments = _build_segments(text, title=title, max_chars=1800)
         if not segments:
-            raise ValueError("Chapter text is empty.")
+            raise ValueError("Chapter text has no speakable words.")
 
         ffmpeg = find_ffmpeg()
         if not ffmpeg:
             raise RuntimeError("FFmpeg not found.")
 
-        # Synthesize segments concurrently (up to 4 at once) for snappy multi-paragraph chapters
-        sem = asyncio.Semaphore(4)
+        # Gentle concurrency (2 at a time) avoids Edge TTS rate-limit drops on 100+ paragraph chapters
+        sem = asyncio.Semaphore(2)
         completed_count = 0
         total_segments = len(segments)
         results: list[Optional[tuple[Path, list[WordTiming], float]]] = [None] * total_segments
@@ -659,6 +710,9 @@ class EdgeTTSProvider(TTSProvider):
             entry = results[idx]
             assert entry is not None
             mp3_path, seg_words, seg_dur = entry
+            if seg_dur <= 0 or not mp3_path.exists() or mp3_path.stat().st_size == 0:
+                continue
+
             concat_files.append(mp3_path)
 
             if seg.is_title:
@@ -682,6 +736,9 @@ class EdgeTTSProvider(TTSProvider):
                 if seg.is_title:
                     title_pause = round(s_dur, 3)
                 cumulative_offset += s_dur
+
+        if not concat_files:
+            raise RuntimeError("No audio segments were produced by Edge TTS.")
 
         if len(concat_files) == 1:
             final_audio = concat_files[0]

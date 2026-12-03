@@ -182,6 +182,26 @@ def test_reddit_title_card_renders_ltr_and_rtl(tmp_path):
     assert ar_png.exists() and ar_png.stat().st_size > 15_000
 
 
+def test_decorative_scene_breaks_skipped_into_pauses():
+    from backend.services.tts import SCENE_BREAK_PAUSE_SECONDS, _build_segments
+
+    novel = (
+        "Subaru blinked in surprise.\n\n"
+        "△▼△▼△▼△\n\n"
+        "※ ※ ※ ※ ※\n\n"
+        "[………]\n\n"
+        "***\n\n"
+        "Minutes later, the hall fell silent."
+    )
+    segs = _build_segments(novel, title="Arc 7 Chapter 3")
+    assert len(segs) == 3  # Title + 2 speakable paragraphs only!
+    assert segs[0].is_title is True
+    assert segs[1].text == "Subaru blinked in surprise."
+    assert segs[1].pause_after == SCENE_BREAK_PAUSE_SECONDS
+    assert segs[2].text == "Minutes later, the hall fell silent."
+    assert segs[2].pause_after == 0.0
+
+
 def test_batch_grouping_breaks_at_sentence_boundaries():
     words = [
         WordTiming("Hello", 0.0, 0.3),
