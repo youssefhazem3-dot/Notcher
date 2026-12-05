@@ -10,6 +10,7 @@ from pydantic import BaseModel
 from backend.models import DialogPathResponse, SystemHealth, VideoInfo
 from backend.services.config_store import load_config, save_config
 from backend.services.ffmpeg_locator import detect_best_encoder, find_ffmpeg, find_ffprobe
+from backend.services.local_tts import local_tts_provider
 from backend.services.native_dialogs import (
     open_file_default,
     open_in_explorer,
@@ -48,6 +49,7 @@ async def get_health() -> SystemHealth:
         ffprobe_path=ffprobe,
         encoder=encoder,
         edge_tts_ready=True,
+        local_tts_ready=local_tts_provider.is_ready(),
         last_save_dir=cfg.get("last_save_dir"),
     )
 

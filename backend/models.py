@@ -17,6 +17,9 @@ class EncoderInfo(BaseModel):
     hardware: bool
 
 
+VoiceSource = Literal["online", "local"]
+
+
 class SystemHealth(BaseModel):
     status: str = "ok"
     ffmpeg_available: bool
@@ -24,6 +27,7 @@ class SystemHealth(BaseModel):
     ffprobe_path: Optional[str] = None
     encoder: EncoderInfo
     edge_tts_ready: bool = True
+    local_tts_ready: bool = False
     last_save_dir: Optional[str] = None
 
 
@@ -49,6 +53,7 @@ class VoiceInfo(BaseModel):
     language_name: str = "English"
     gender: str
     curated: bool = False
+    source: VoiceSource = "online"
 
 
 class VoiceSettings(BaseModel):

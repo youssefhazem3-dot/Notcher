@@ -2,6 +2,8 @@
 __pycache__/
 *.pyc
 bin/
+webview2/
+assets/models/
 Notcher.exe
 notcher_config.json
 notcher.log

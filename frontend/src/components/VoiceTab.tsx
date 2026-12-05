@@ -1,7 +1,7 @@
-import { Loader2, Play, Search, Sparkles, Square } from "lucide-react";
-import { useMemo, useState } from "react";
+import { Globe, HardDrive, Loader2, Play, Search, Sparkles, Square } from "lucide-react";
+import { useEffect, useMemo, useState } from "react";
 import type { DetectedLanguage } from "../language";
-import type { VoiceInfo, VoiceSettings } from "../types";
+import type { VoiceInfo, VoiceSettings, VoiceSource } from "../types";
 
 interface VoiceTabProps {
   voices: VoiceInfo[];
@@ -25,18 +25,42 @@ export function VoiceTab({
   onTogglePreview,
 }: VoiceTabProps) {
   const [query, setQuery] = useState("");
+  const [sourceFilter, setSourceFilter] = useState<VoiceSource>(() =>
+    settings.voice.startsWith("local:") ? "local" : "online"
+  );
+
+  const onlineCount = useMemo(
+    () => voices.filter((v) => v.source === "online").length,
+    [voices]
+  );
+  const localCount = useMemo(
+    () => voices.filter((v) => v.source === "local").length,
+    [voices]
+  );
+
+  // Auto-switch to Local when user opens app completely offline (0 online voices loaded)
+  useEffect(() => {
+    if (!loadingVoices && onlineCount === 0 && localCount > 0 && sourceFilter === "online") {
+      setSourceFilter("local");
+    }
+  }, [loadingVoices, onlineCount, localCount, sourceFilter]);
+
+  const sourceVoices = useMemo(
+    () => voices.filter((v) => v.source === sourceFilter),
+    [voices, sourceFilter]
+  );
 
   const grouped = useMemo(() => {
     const q = query.trim().toLowerCase();
     const filtered = q
-      ? voices.filter(
+      ? sourceVoices.filter(
           (v) =>
             v.display_name.toLowerCase().includes(q) ||
             v.language_name.toLowerCase().includes(q) ||
             v.short_name.toLowerCase().includes(q) ||
             v.locale.toLowerCase().includes(q)
         )
-      : voices;
+      : sourceVoices;
 
     const map = new Map<string, { code: string; name: string; items: VoiceInfo[] }>();
     for (const v of filtered) {
@@ -49,23 +73,25 @@ export function VoiceTab({
     }
 
     const list = Array.from(map.values());
-    // Pin detected chapter language right at the top when text is pasted
     list.sort((a, b) => {
       if (hasText && a.code === detectedLang.code && b.code !== detectedLang.code) return -1;
       if (hasText && b.code === detectedLang.code && a.code !== detectedLang.code) return 1;
       return 0;
     });
     return list;
-  }, [voices, query, detectedLang.code, hasText]);
+  }, [sourceVoices, query, detectedLang.code, hasText]);
 
   const currentVoice = useMemo(
     () => voices.find((v) => v.short_name === settings.voice),
     [voices, settings.voice]
   );
 
+  // Prefer suggesting a matching language voice within the active Online/Local mode
   const matchingFirstVoice = useMemo(
-    () => voices.find((v) => v.language_code === detectedLang.code),
-    [voices, detectedLang.code]
+    () =>
+      sourceVoices.find((v) => v.language_code === detectedLang.code) ||
+      voices.find((v) => v.language_code === detectedLang.code),
+    [sourceVoices, voices, detectedLang.code]
   );
 
   const showLangSwitchHint =
@@ -78,7 +104,42 @@ export function VoiceTab({
     onChange({ ...settings, ...patch });
 
   return (
-    <div className="flex flex-col gap-2.5">
+    <div className="flex flex-col gap-2">
+      {/* Online vs Local (Offline) Mode Switcher */}
+      <div className="grid grid-cols-2 gap-2">
+        <button
+          type="button"
+          onClick={() => setSourceFilter("online")}
+          className={`h-8.5 px-3 rounded-xl border text-xs font-medium inline-flex items-center justify-center gap-1.5 transition-all cursor-pointer ${
+            sourceFilter === "online"
+              ? "border-amber-500/80 bg-amber-500/12 text-amber-300 shadow-[0_0_12px_rgba(245,158,11,0.14)]"
+              : "border-zinc-800 bg-[#121215] text-zinc-400 hover:text-zinc-200 hover:border-zinc-700"
+          }`}
+        >
+          <Globe className="w-3.5 h-3.5" />
+          <span>Online</span>
+          {!loadingVoices && (
+            <span className="text-[10.5px] opacity-75 tabular-nums">({onlineCount})</span>
+          )}
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setSourceFilter("local")}
+          className={`h-8.5 px-3 rounded-xl border text-xs font-medium inline-flex items-center justify-center gap-1.5 transition-all cursor-pointer ${
+            sourceFilter === "local"
+              ? "border-amber-500/80 bg-amber-500/12 text-amber-300 shadow-[0_0_12px_rgba(245,158,11,0.14)]"
+              : "border-zinc-800 bg-[#121215] text-zinc-400 hover:text-zinc-200 hover:border-zinc-700"
+          }`}
+        >
+          <HardDrive className="w-3.5 h-3.5" />
+          <span>Local (Offline)</span>
+          {!loadingVoices && (
+            <span className="text-[10.5px] opacity-75 tabular-nums">({localCount})</span>
+          )}
+        </button>
+      </div>
+
       {/* Quick 1-click switch suggestion if pasted text is in another language */}
       {showLangSwitchHint && matchingFirstVoice && (
         <div className="px-2.5 py-1.5 rounded-lg bg-amber-500/10 border border-amber-500/25 flex items-center justify-between gap-2 text-[11.5px]">
@@ -87,7 +148,10 @@ export function VoiceTab({
           </span>
           <button
             type="button"
-            onClick={() => update({ voice: matchingFirstVoice.short_name })}
+            onClick={() => {
+              setSourceFilter(matchingFirstVoice.source);
+              update({ voice: matchingFirstVoice.short_name });
+            }}
             className="px-2 py-0.5 rounded-md bg-amber-500 hover:bg-amber-400 text-[#0E0E10] font-semibold text-[11px] shrink-0 transition-colors cursor-pointer"
           >
             Use {matchingFirstVoice.display_name.split("—")[0].trim()}
@@ -103,7 +167,11 @@ export function VoiceTab({
             type="text"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder="Filter famous voices by language or name..."
+            placeholder={
+              sourceFilter === "local"
+                ? "Filter offline voices by language or name..."
+                : "Filter online voices by language or name..."
+            }
             className="w-full h-8.5 pl-8.5 pr-3 rounded-lg bg-[#121215] border border-zinc-800 text-xs text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-amber-500/60"
           />
         </div>
@@ -125,15 +193,19 @@ export function VoiceTab({
       </div>
 
       {/* Clean Curated Language-Grouped Voice List */}
-      <div className="h-[132px] overflow-y-auto rounded-xl border border-zinc-800/90 bg-[#121215] p-1.5 space-y-1.5">
+      <div className="h-[116px] overflow-y-auto rounded-xl border border-zinc-800/90 bg-[#121215] p-1.5 space-y-1.5">
         {loadingVoices ? (
           <div className="h-full flex items-center justify-center text-xs text-zinc-500 gap-2">
             <Loader2 className="w-4 h-4 animate-spin text-amber-400" />
-            Loading curated voices...
+            Loading voices...
           </div>
         ) : grouped.length === 0 ? (
-          <div className="h-full flex items-center justify-center text-xs text-zinc-500">
-            No matching voices found.
+          <div className="h-full flex items-center justify-center text-center px-3 text-xs text-zinc-500">
+            {sourceFilter === "online" && onlineCount === 0
+              ? "Offline — switch to Local (Offline) voices to narrate without internet."
+              : sourceFilter === "local" && localCount === 0
+              ? "Local voice models not installed yet. Run scripts/download_local_voices.ps1."
+              : "No matching voices found."}
           </div>
         ) : (
           grouped.map((group) => {

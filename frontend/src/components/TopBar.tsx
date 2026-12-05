@@ -7,6 +7,7 @@ interface TopBarProps {
   video: VideoInfo | null;
   aspectRatio: AspectPreset;
   outputQuality: OutputQuality;
+  isLocalVoice: boolean;
   onOpenFolder: () => void;
 }
 
@@ -15,6 +16,7 @@ export function TopBar({
   video,
   aspectRatio,
   outputQuality,
+  isLocalVoice,
   onOpenFolder,
 }: TopBarProps) {
   const spec = computeOutputSpec(video, outputQuality, aspectRatio);
@@ -64,7 +66,7 @@ export function TopBar({
               health?.ffmpeg_available ? "bg-emerald-400" : "bg-amber-400"
             }`}
           />
-          <span>Edge TTS</span>
+          <span>{isLocalVoice ? "Local TTS • Offline" : "Edge TTS • Online"}</span>
         </div>
 
         <button

@@ -17,6 +17,8 @@ export interface EncoderInfo {
   hardware: boolean;
 }
 
+export type VoiceSource = "online" | "local";
+
 export interface SystemHealth {
   status: string;
   ffmpeg_available: boolean;
@@ -24,6 +26,7 @@ export interface SystemHealth {
   ffprobe_path?: string | null;
   encoder: EncoderInfo;
   edge_tts_ready: boolean;
+  local_tts_ready?: boolean;
   last_save_dir?: string | null;
 }
 
@@ -49,6 +52,7 @@ export interface VoiceInfo {
   language_name: string;
   gender: string;
   curated: boolean;
+  source: VoiceSource;
 }
 
 export interface VoiceSettings {

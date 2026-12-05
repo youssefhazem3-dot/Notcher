@@ -25,11 +25,80 @@ def test_api_health_and_voices():
     vres = client.get("/api/voices")
     assert vres.status_code == 200
     voices = vres.json()
-    # Curated famous voices per language (concise & uncluttered)
-    assert 30 <= len(voices) <= 70
-    assert voices[0]["curated"] is True
-    assert any(v["short_name"] == "en-US-BrianNeural" for v in voices)
-    assert any(v["short_name"] == "ar-SA-HamedNeural" for v in voices)
+    online_voices = [v for v in voices if v["source"] == "online"]
+    local_voices = [v for v in voices if v["source"] == "local"]
+    assert 30 <= len(online_voices) <= 70
+    assert len(local_voices) >= 10
+    assert any(v["short_name"] == "en-US-BrianNeural" for v in online_voices)
+    assert any(v["short_name"] == "ar-SA-HamedNeural" for v in online_voices)
+    assert any(v["short_name"] == "local:kokoro:am_michael" for v in local_voices)
+    assert any(v["short_name"] == "local:piper:ar_JO-kareem-medium" for v in local_voices)
+
+
+def test_local_offline_voices_preview_and_render(tmp_path: Path):
+    """Verify 100% offline Kokoro-82M (English) and Piper (Arabic) voice preview + full MP4 render."""
+    client = TestClient(app)
+
+    # 1) Offline English preview (Kokoro-82M + pitch shift)
+    r_en = client.post(
+        "/api/voices/preview",
+        json={
+            "text": "He stepped into the silent hall.",
+            "voice": "local:kokoro:am_michael",
+            "speed": 1.0,
+            "pitch": -5,
+        },
+    )
+    assert r_en.status_code == 200, r_en.text
+    assert len(r_en.content) > 4000
+
+    # 2) Offline Arabic preview (Piper Kareem)
+    r_ar = client.post(
+        "/api/voices/preview",
+        json={
+            "text": "خطا بخطوات هادئة داخل القاعة الصامتة.",
+            "voice": "local:piper:ar_JO-kareem-medium",
+            "speed": 1.0,
+            "pitch": 0,
+        },
+    )
+    assert r_ar.status_code == 200, r_ar.text
+    assert len(r_ar.content) > 4000
+
+    # 3) Full offline MP4 render with title card + paragraph pause
+    ffmpeg = find_ffmpeg()
+    assert ffmpeg
+    bg = tmp_path / "bg.mp4"
+    out = tmp_path / "offline_out.mp4"
+    subprocess.run(
+        [
+            ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+            "-f", "lavfi", "-i", "color=c=#141a24:s=1280x720:d=1.5:r=30",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", str(bg),
+        ],
+        check=True,
+    )
+    req = RenderRequest(
+        title="Offline Novel Test",
+        text="Subaru: [——Uwah, it’s working offline!]\n\nPeeking behind the shelf, he smiled.",
+        video_path=str(bg),
+        output_path=str(out),
+        output_quality="720p",
+        aspect_ratio="16:9",
+        voice=VoiceSettings(voice="local:kokoro:am_michael", speed=1.05, pitch=0),
+        captions=CaptionSettings(preset="karaoke", words_per_chunk=4, backdrop=True),
+    )
+
+    async def run_job():
+        st = render_manager.start_job(req)
+        await render_manager.jobs[st.job_id].task
+        return render_manager.get_status(st.job_id)
+
+    final_st = asyncio.run(run_job())
+    assert final_st is not None and final_st.state == "done", f"Offline render failed: {final_st.error if final_st else ''}"
+    assert out.exists() and out.stat().st_size > 20_000
+    info = probe_video_info(str(out))
+    assert info.width == 1280 and info.height == 720 and info.duration > 3.5
 
 
 def test_end_to_end_render_loops_and_mutes_source_video(tmp_path: Path):

@@ -791,4 +791,63 @@ class EdgeTTSProvider(TTSProvider):
         )
 
 
-tts_provider = EdgeTTSProvider()
+class HybridTTSProvider(TTSProvider):
+    """Routes seamlessly between Online (Edge TTS) and Local (Kokoro-82M + Piper) voices."""
+
+    def __init__(self, online: EdgeTTSProvider) -> None:
+        self.online = online
+
+    async def list_voices(self) -> list[VoiceInfo]:
+        from backend.services.local_tts import local_tts_provider
+
+        local_voices = local_tts_provider.list_voices()
+        online_voices: list[VoiceInfo] = []
+        try:
+            online_voices = await self.online.list_voices()
+        except Exception:
+            # Stay fully functional with local voices even when completely offline!
+            online_voices = []
+
+        if not online_voices and not local_voices:
+            raise RuntimeError("No voices available (offline and local voice models are not installed).")
+        return [*online_voices, *local_voices]
+
+    async def synthesize_preview(self, text: str, settings: VoiceSettings) -> bytes:
+        from backend.services.local_tts import is_local_voice, local_tts_provider
+
+        if is_local_voice(settings.voice):
+            return await local_tts_provider.synthesize_preview(text, settings)
+        return await self.online.synthesize_preview(text, settings)
+
+    async def synthesize_chapter(
+        self,
+        text: str,
+        settings: VoiceSettings,
+        work_dir: Path,
+        title: str = "",
+        on_progress: Optional[Callable[[int, int], None]] = None,
+        cancel_event: Optional[asyncio.Event] = None,
+    ) -> SynthesisResult:
+        from backend.services.local_tts import is_local_voice, local_tts_provider
+
+        if is_local_voice(settings.voice):
+            return await local_tts_provider.synthesize_chapter(
+                text=text,
+                settings=settings,
+                work_dir=work_dir,
+                title=title,
+                on_progress=on_progress,
+                cancel_event=cancel_event,
+            )
+        return await self.online.synthesize_chapter(
+            text=text,
+            settings=settings,
+            work_dir=work_dir,
+            title=title,
+            on_progress=on_progress,
+            cancel_event=cancel_event,
+        )
+
+
+edge_tts_provider = EdgeTTSProvider()
+tts_provider = HybridTTSProvider(edge_tts_provider)

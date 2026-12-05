@@ -29,12 +29,12 @@
 
 - **Reddit-Style Intro Title Card:** Add an optional chapter title to show a crisp Reddit-style story card at the start while the narrator reads the title, pauses cleanly, and then begins the chapter (auto-supports LTR & Arabic/RTL titles).
 - **Natural Paragraph Pauses & Exact Novel Punctuation:** Blank-line gaps between paragraphs automatically trigger clean narrator pauses (clearing captions while paused), and word timings align back onto your exact pasted text so colons, brackets, quotes, dashes, commas, and periods appear verbatim.
-- **Natural Free Narration (Edge TTS):** Curated list of ~49 top voices grouped across major languages (English, Arabic, Spanish, French, German, Japanese, Korean, Chinese, Portuguese, Italian, Russian, Turkish, Hindi, Hebrew, Persian, Urdu, Indonesian, Dutch, Polish) with instant voice preview, speed (`0.75x–1.50x`), and pitch (`-15Hz` to `+15Hz`) controls.
+- **Online & Local (Offline) Voices:** Switch freely in the Voice tab between **49 Online Edge TTS voices** (19 languages) and **18 Local Offline neural voices** powered by **Kokoro-82M** (English, Spanish, French, Italian, Portuguese, Hindi) + **Piper** (Arabic) — zero internet required in Local mode, with speed (`0.75x–1.50x`) and pitch (`-15Hz` to `+15Hz`) support on both.
 - **Long-Chapter Sync (Zero Drift):** Automatically splits long chapters on paragraph/sentence boundaries, synthesizes chunks reliably with retries, measures exact audio chunk durations via `ffprobe`, and keeps captions locked in sync even across 30+ minute chapters.
 - **Auto Language & Right-to-Left (RTL) Captions:** Automatically detects Arabic, Hebrew, Persian, and Urdu scripts, applies proper BiDi run ordering in FFmpeg `libass`, switches Arabic text to bundled **Cairo Bold**, and highlights words smoothly **right-to-left** in both preview and export.
 - **Auto-Adapting Muted & Looped Video:** Always strips original background audio, seamlessly loops shorter clips to match narration length, handles ±90° phone rotation metadata, and supports common aspect ratios (`Auto`, `16:9`, `9:16`, `1:1`, `4:5`) with clean center cover-cropping.
 - **Crisp 1080p+ Output & GPU Acceleration:** Auto-probes Intel QuickSync (`h264_qsv`) with automatic `libx264` fallback, and defaults to **Auto 1080p+** (keeps 1080p/1440p/4K native while cleanly Lanczos-upscaling lower-res clips *before* burning captions so text stays sharp HD).
-- **Standalone Dark Studio Window:** Launches via a clean standalone Microsoft Edge `--app` window (with Copilot/Writing Assistance and Video Enhance overlays suppressed) and shuts down the local Python backend automatically when closed.
+- **Native Dark Desktop Window (`Notcher.exe`):** Runs as a true native Windows 11 WebView2 desktop app with a dark title bar, Notcher's Warm Amber icon on the title bar & Taskbar (pins cleanly to the Taskbar without turning into the Edge icon), zero Edge Copilot/Enhance overlays, and instant backend cleanup on close.
 
 ---
 
@@ -71,7 +71,12 @@
 4. **Launch Notcher:**
    Double-click **`Notcher.bat`** — on first run it automatically creates `.venv`, installs Python dependencies from `requirements.txt`, and opens the Notcher studio window.
 
-### Optional: Build Custom-Icon Launcher & Desktop Shortcut
+### Optional: Download Local Offline Voices & Build Custom-Icon Launcher
+
+To download the local offline voice models (~398 MB: Kokoro-82M + Piper Arabic) into `assets\models\`:
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\download_local_voices.ps1
+```
 
 To generate the standalone custom-icon `Notcher.exe` launcher and pin a Desktop shortcut:
 ```powershell

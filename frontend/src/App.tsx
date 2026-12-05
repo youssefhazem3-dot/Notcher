@@ -288,8 +288,12 @@ export default function App() {
   const voiceShortLabel = useMemo(() => {
     const found = voices.find((v) => v.short_name === voiceSettings.voice);
     if (found) {
-      const name = found.short_name.split("-").pop()?.replace("Neural", "") || found.display_name;
-      return `${name} Neural`;
+      const base = found.display_name.split("—")[0].trim();
+      return found.source === "local" ? `${base} (Local)` : `${base} Neural`;
+    }
+    if (voiceSettings.voice.startsWith("local:")) {
+      const slug = voiceSettings.voice.split(":").pop() || "Local";
+      return `${slug} (Local)`;
     }
     const fallback = voiceSettings.voice.split("-").pop()?.replace("Neural", "") || "Brian";
     return `${fallback} Neural`;
@@ -311,6 +315,7 @@ export default function App() {
         video={video}
         aspectRatio={aspectRatio}
         outputQuality={outputQuality}
+        isLocalVoice={voiceSettings.voice.startsWith("local:")}
         onOpenFolder={() => api.openFolder(renderStatus?.output_path || health?.last_save_dir)}
       />
 
