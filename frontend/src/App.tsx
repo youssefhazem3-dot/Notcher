@@ -343,7 +343,7 @@ export default function App() {
       )}
 
       {/* Main 2-Column Concept B Studio Workspace */}
-      <main className="flex-1 min-h-0 px-5 py-3.5 grid grid-cols-12 gap-4 overflow-y-auto">
+      <main className="flex-1 min-h-0 px-5 pt-3.5 pb-4 grid grid-cols-12 gap-4 overflow-y-auto">
         {/* Left Column */}
         <div className="col-span-5 min-h-0 flex flex-col gap-3">
           <ChapterEditor

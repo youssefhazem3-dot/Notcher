@@ -40,7 +40,7 @@ export function TopBar() {
   return (
     <header
       onMouseDown={handleDragStart}
-      className="h-12 shrink-0 pl-5 pr-2 border-b border-zinc-800/90 bg-[#0E0E10] flex items-center justify-between select-none"
+      className="h-12 shrink-0 pl-5 pr-3 border-b border-zinc-800/90 bg-[#0E0E10] flex items-center justify-between select-none"
     >
       {/* Big Notcher Icon + Big Wordmark */}
       <div className="flex items-center gap-3 pointer-events-none">

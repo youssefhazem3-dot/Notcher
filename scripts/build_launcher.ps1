@@ -38,6 +38,9 @@ internal static class NativeWin32
     public const int WM_NCCALCSIZE = 0x0083;
     public const int WM_NCHITTEST = 0x0084;
     public const int WM_NCLBUTTONDOWN = 0x00A1;
+    public const int SM_CXFRAME = 32;
+    public const int SM_CYFRAME = 33;
+    public const int SM_CXPADDEDBORDER = 92;
     public const int HTCAPTION = 2;
     public const int HTLEFT = 10;
     public const int HTRIGHT = 11;
@@ -47,6 +50,12 @@ internal static class NativeWin32
     public const int HTBOTTOM = 15;
     public const int HTBOTTOMLEFT = 16;
     public const int HTBOTTOMRIGHT = 17;
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct MARGINS
+    {
+        public int Left, Right, Top, Bottom;
+    }
 
     [StructLayout(LayoutKind.Sequential)]
     public struct RECT
@@ -72,8 +81,14 @@ internal static class NativeWin32
     [DllImport("dwmapi.dll")]
     public static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
 
+    [DllImport("dwmapi.dll")]
+    public static extern int DwmExtendFrameIntoClientArea(IntPtr hwnd, ref MARGINS margins);
+
     [DllImport("user32.dll")]
     public static extern bool SetProcessDPIAware();
+
+    [DllImport("user32.dll")]
+    public static extern int GetSystemMetrics(int nIndex);
 
     [DllImport("user32.dll")]
     public static extern bool ReleaseCapture();
@@ -90,6 +105,12 @@ internal static class NativeWin32
             // DWMWA_WINDOW_CORNER_PREFERENCE = 33, DWMWCP_ROUND = 2
             int round = 2;
             DwmSetWindowAttribute(hwnd, 33, ref round, sizeof(int));
+            // DWMWA_BORDER_COLOR = 34 (COLORREF 0x00BBGGRR -> #32323A crisp subtle rim)
+            int borderColor = 0x003A3232;
+            DwmSetWindowAttribute(hwnd, 34, ref borderColor, sizeof(int));
+            // Extend 1px top sheet so Win11 draws native soft drop shadow + outer border cleanly
+            var margins = new MARGINS { Left = 0, Right = 0, Top = 1, Bottom = 0 };
+            DwmExtendFrameIntoClientArea(hwnd, ref margins);
         }
         catch { }
     }
@@ -115,7 +136,7 @@ internal sealed class NotcherForm : Form
         StartPosition = FormStartPosition.CenterScreen;
         BackColor = Color.FromArgb(14, 14, 16);
         FormBorderStyle = FormBorderStyle.Sizable;
-        Padding = new Padding(5);
+        Padding = new Padding(0, 4, 0, 0);
 
         try
         {
@@ -160,20 +181,30 @@ internal sealed class NotcherForm : Form
     {
         if (m.Msg == NativeWin32.WM_NCCALCSIZE && m.WParam != IntPtr.Zero)
         {
-            // Remove standard OS title bar while keeping native Win11 resize, snap & rounded corners
+            var nccsp = (NativeWin32.NCCALCSIZE_PARAMS)Marshal.PtrToStructure(
+                m.LParam,
+                typeof(NativeWin32.NCCALCSIZE_PARAMS)
+            );
             if (WindowState == FormWindowState.Maximized)
             {
-                var nccsp = (NativeWin32.NCCALCSIZE_PARAMS)Marshal.PtrToStructure(
-                    m.LParam,
-                    typeof(NativeWin32.NCCALCSIZE_PARAMS)
-                );
                 Rectangle wa = Screen.FromHandle(Handle).WorkingArea;
                 nccsp.rgrc0.Left = wa.Left;
                 nccsp.rgrc0.Top = wa.Top;
                 nccsp.rgrc0.Right = wa.Right;
                 nccsp.rgrc0.Bottom = wa.Bottom;
-                Marshal.StructureToPtr(nccsp, m.LParam, false);
             }
+            else
+            {
+                // Preserve Win11 native invisible Left/Right/Bottom resize frame so nothing gets clipped!
+                int pad = NativeWin32.GetSystemMetrics(NativeWin32.SM_CXPADDEDBORDER);
+                int bx = NativeWin32.GetSystemMetrics(NativeWin32.SM_CXFRAME) + pad;
+                int by = NativeWin32.GetSystemMetrics(NativeWin32.SM_CYFRAME) + pad;
+                nccsp.rgrc0.Left += bx;
+                nccsp.rgrc0.Right -= bx;
+                nccsp.rgrc0.Bottom -= by;
+                // Keep Top at 0 (removes OS caption bar cleanly; 4px top Padding handles top-edge resize)
+            }
+            Marshal.StructureToPtr(nccsp, m.LParam, false);
             m.Result = IntPtr.Zero;
             return;
         }
@@ -193,10 +224,7 @@ internal sealed class NotcherForm : Form
             if (top && right) { m.Result = (IntPtr)NativeWin32.HTTOPRIGHT; return; }
             if (bottom && left) { m.Result = (IntPtr)NativeWin32.HTBOTTOMLEFT; return; }
             if (bottom && right) { m.Result = (IntPtr)NativeWin32.HTBOTTOMRIGHT; return; }
-            if (left) { m.Result = (IntPtr)NativeWin32.HTLEFT; return; }
-            if (right) { m.Result = (IntPtr)NativeWin32.HTRIGHT; return; }
             if (top) { m.Result = (IntPtr)NativeWin32.HTTOP; return; }
-            if (bottom) { m.Result = (IntPtr)NativeWin32.HTBOTTOM; return; }
         }
 
         base.WndProc(ref m);
@@ -206,7 +234,7 @@ internal sealed class NotcherForm : Form
     {
         Padding = WindowState == FormWindowState.Maximized
             ? Padding.Empty
-            : new Padding(5);
+            : new Padding(0, 4, 0, 0);
         try
         {
             if (_webView.CoreWebView2 != null)
