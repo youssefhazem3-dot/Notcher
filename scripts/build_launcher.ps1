@@ -101,7 +101,7 @@ internal sealed class NotcherForm : Form
     private readonly Process _serverProc;
     private readonly WebView2 _webView;
     private readonly Label _loadingLabel;
-    private const int RESIZE_BORDER = 6;
+    private const int RESIZE_BORDER = 7;
 
     public NotcherForm(string baseDir, int port, Process serverProc)
     {
@@ -111,11 +111,11 @@ internal sealed class NotcherForm : Form
         Text = "Notcher";
         Width = 1380;
         Height = 860;
-        MinimumSize = new Size(1060, 660);
+        MinimumSize = new Size(860, 560);
         StartPosition = FormStartPosition.CenterScreen;
         BackColor = Color.FromArgb(14, 14, 16);
         FormBorderStyle = FormBorderStyle.Sizable;
-        Padding = new Padding(0);
+        Padding = new Padding(5);
 
         try
         {
@@ -180,7 +180,10 @@ internal sealed class NotcherForm : Form
 
         if (m.Msg == NativeWin32.WM_NCHITTEST && WindowState == FormWindowState.Normal)
         {
-            Point pt = PointToClient(new Point(m.LParam.ToInt32()));
+            long lp = m.LParam.ToInt64();
+            int screenX = (short)(lp & 0xFFFF);
+            int screenY = (short)((lp >> 16) & 0xFFFF);
+            Point pt = PointToClient(new Point(screenX, screenY));
             bool left = pt.X <= RESIZE_BORDER;
             bool right = pt.X >= ClientSize.Width - RESIZE_BORDER;
             bool top = pt.Y <= RESIZE_BORDER;
@@ -201,6 +204,9 @@ internal sealed class NotcherForm : Form
 
     private void NotifyWindowState()
     {
+        Padding = WindowState == FormWindowState.Maximized
+            ? Padding.Empty
+            : new Padding(5);
         try
         {
             if (_webView.CoreWebView2 != null)
