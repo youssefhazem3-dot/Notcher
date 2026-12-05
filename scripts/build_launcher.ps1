@@ -35,6 +35,7 @@ using Microsoft.Web.WebView2.WinForms;
 
 internal static class NativeWin32
 {
+    public const int WM_GETMINMAXINFO = 0x0024;
     public const int WM_NCCALCSIZE = 0x0083;
     public const int WM_NCHITTEST = 0x0084;
     public const int WM_NCLBUTTONDOWN = 0x00A1;
@@ -50,6 +51,22 @@ internal static class NativeWin32
     public const int HTBOTTOM = 15;
     public const int HTBOTTOMLEFT = 16;
     public const int HTBOTTOMRIGHT = 17;
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct POINT
+    {
+        public int X, Y;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct MINMAXINFO
+    {
+        public POINT ptReserved;
+        public POINT ptMaxSize;
+        public POINT ptMaxPosition;
+        public POINT ptMinTrackSize;
+        public POINT ptMaxTrackSize;
+    }
 
     [StructLayout(LayoutKind.Sequential)]
     public struct MARGINS
@@ -179,6 +196,22 @@ internal sealed class NotcherForm : Form
 
     protected override void WndProc(ref Message m)
     {
+        if (m.Msg == NativeWin32.WM_GETMINMAXINFO)
+        {
+            base.WndProc(ref m);
+            var mmi = (NativeWin32.MINMAXINFO)Marshal.PtrToStructure(m.LParam, typeof(NativeWin32.MINMAXINFO));
+            Screen scr = Screen.FromHandle(Handle);
+            Rectangle wa = scr.WorkingArea;
+            Rectangle mon = scr.Bounds;
+            mmi.ptMaxPosition.X = Math.Abs(wa.Left - mon.Left);
+            mmi.ptMaxPosition.Y = Math.Abs(wa.Top - mon.Top);
+            mmi.ptMaxSize.X = wa.Width;
+            mmi.ptMaxSize.Y = wa.Height;
+            Marshal.StructureToPtr(mmi, m.LParam, true);
+            m.Result = IntPtr.Zero;
+            return;
+        }
+
         if (m.Msg == NativeWin32.WM_NCCALCSIZE && m.WParam != IntPtr.Zero)
         {
             var nccsp = (NativeWin32.NCCALCSIZE_PARAMS)Marshal.PtrToStructure(
