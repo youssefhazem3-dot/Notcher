@@ -1,22 +1,18 @@
 import { FolderOpen } from "lucide-react";
-import type { AspectPreset, OutputQuality, SystemHealth, VideoInfo } from "../types";
+import type { AspectPreset, OutputQuality, VideoInfo } from "../types";
 import { computeOutputSpec } from "./BackgroundTab";
 
 interface TopBarProps {
-  health: SystemHealth | null;
   video: VideoInfo | null;
   aspectRatio: AspectPreset;
   outputQuality: OutputQuality;
-  isLocalVoice: boolean;
   onOpenFolder: () => void;
 }
 
 export function TopBar({
-  health,
   video,
   aspectRatio,
   outputQuality,
-  isLocalVoice,
   onOpenFolder,
 }: TopBarProps) {
   const spec = computeOutputSpec(video, outputQuality, aspectRatio);
@@ -44,7 +40,7 @@ export function TopBar({
         </span>
       </div>
 
-      {/* Right status pills */}
+      {/* Right controls */}
       <div className="flex items-center gap-2.5">
         <div
           className={`px-3 py-1.5 rounded-lg border text-xs font-medium transition-colors ${
@@ -58,15 +54,6 @@ export function TopBar({
             : video
             ? `Auto-Aspect: ${spec.aspectLabel} (${spec.w}×${spec.h})`
             : "Auto-Aspect Active"}
-        </div>
-
-        <div className="px-3 py-1.5 rounded-lg bg-[#18181B] border border-zinc-800 text-xs font-medium text-zinc-300 flex items-center gap-2">
-          <span
-            className={`w-1.5 h-1.5 rounded-full ${
-              health?.ffmpeg_available ? "bg-emerald-400" : "bg-amber-400"
-            }`}
-          />
-          <span>{isLocalVoice ? "Local TTS • Offline" : "Edge TTS • Online"}</span>
         </div>
 
         <button

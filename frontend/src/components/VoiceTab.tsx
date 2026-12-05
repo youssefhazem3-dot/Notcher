@@ -1,5 +1,5 @@
-import { Globe, HardDrive, Loader2, Play, Search, Sparkles, Square } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { Globe, HardDrive, Loader2, Play, RefreshCw, Search, Sparkles, Square } from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { DetectedLanguage } from "../language";
 import type { VoiceInfo, VoiceSettings, VoiceSource } from "../types";
 
@@ -12,6 +12,7 @@ interface VoiceTabProps {
   previewState: "idle" | "loading" | "playing";
   onChange: (next: VoiceSettings) => void;
   onTogglePreview: () => void;
+  onRefreshVoices: () => void;
 }
 
 export function VoiceTab({
@@ -23,11 +24,13 @@ export function VoiceTab({
   previewState,
   onChange,
   onTogglePreview,
+  onRefreshVoices,
 }: VoiceTabProps) {
   const [query, setQuery] = useState("");
   const [sourceFilter, setSourceFilter] = useState<VoiceSource>(() =>
     settings.voice.startsWith("local:") ? "local" : "online"
   );
+  const autoSwitchedOfflineRef = useRef(false);
 
   const onlineCount = useMemo(
     () => voices.filter((v) => v.source === "online").length,
@@ -38,9 +41,17 @@ export function VoiceTab({
     [voices]
   );
 
-  // Auto-switch to Local when user opens app completely offline (0 online voices loaded)
+  // Auto-switch to Local ONCE on startup when launched completely offline (0 online voices loaded),
+  // without preventing the user from clicking Online later to check if internet came back!
   useEffect(() => {
-    if (!loadingVoices && onlineCount === 0 && localCount > 0 && sourceFilter === "online") {
+    if (
+      !autoSwitchedOfflineRef.current &&
+      !loadingVoices &&
+      onlineCount === 0 &&
+      localCount > 0 &&
+      sourceFilter === "online"
+    ) {
+      autoSwitchedOfflineRef.current = true;
       setSourceFilter("local");
     }
   }, [loadingVoices, onlineCount, localCount, sourceFilter]);
@@ -109,7 +120,12 @@ export function VoiceTab({
       <div className="grid grid-cols-2 gap-2">
         <button
           type="button"
-          onClick={() => setSourceFilter("online")}
+          onClick={() => {
+            setSourceFilter("online");
+            if (onlineCount === 0 && !loadingVoices) {
+              onRefreshVoices();
+            }
+          }}
           className={`h-8.5 px-3 rounded-xl border text-xs font-medium inline-flex items-center justify-center gap-1.5 transition-all cursor-pointer ${
             sourceFilter === "online"
               ? "border-amber-500/80 bg-amber-500/12 text-amber-300 shadow-[0_0_12px_rgba(245,158,11,0.14)]"
@@ -200,12 +216,24 @@ export function VoiceTab({
             Loading voices...
           </div>
         ) : grouped.length === 0 ? (
-          <div className="h-full flex items-center justify-center text-center px-3 text-xs text-zinc-500">
-            {sourceFilter === "online" && onlineCount === 0
-              ? "Offline — switch to Local (Offline) voices to narrate without internet."
-              : sourceFilter === "local" && localCount === 0
-              ? "Local voice models not installed yet. Run scripts/download_local_voices.ps1."
-              : "No matching voices found."}
+          <div className="h-full flex flex-col items-center justify-center text-center px-3 gap-2 text-xs text-zinc-500">
+            <span>
+              {sourceFilter === "online" && onlineCount === 0
+                ? "Could not reach Online Edge TTS voices (offline)."
+                : sourceFilter === "local" && localCount === 0
+                ? "Local voice models not installed yet. Run scripts/download_local_voices.ps1."
+                : "No matching voices found."}
+            </span>
+            {sourceFilter === "online" && onlineCount === 0 && (
+              <button
+                type="button"
+                onClick={onRefreshVoices}
+                className="px-2.5 py-1 rounded-lg bg-zinc-800 hover:bg-zinc-700 border border-zinc-700 text-zinc-200 text-[11px] font-medium inline-flex items-center gap-1.5 transition-colors cursor-pointer"
+              >
+                <RefreshCw className="w-3 h-3 text-amber-400" />
+                Check Connection &amp; Reload
+              </button>
+            )}
           </div>
         ) : (
           grouped.map((group) => {

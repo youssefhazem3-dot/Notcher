@@ -803,7 +803,7 @@ class HybridTTSProvider(TTSProvider):
         local_voices = local_tts_provider.list_voices()
         online_voices: list[VoiceInfo] = []
         try:
-            online_voices = await self.online.list_voices()
+            online_voices = await asyncio.wait_for(self.online.list_voices(), timeout=6.0)
         except Exception:
             # Stay fully functional with local voices even when completely offline!
             online_voices = []

@@ -98,7 +98,19 @@ export default function App() {
     };
   }, []);
 
-  // Initial load: health, saved preferences, Edge TTS voices
+  const refreshVoices = useCallback(async () => {
+    setLoadingVoices(true);
+    try {
+      const list = await api.listVoices();
+      setVoices(list);
+    } catch (err) {
+      setToastError(err instanceof Error ? err.message : "Could not load voices");
+    } finally {
+      setLoadingVoices(false);
+    }
+  }, []);
+
+  // Initial load: health, saved preferences, voices
   useEffect(() => {
     api.getHealth().then(setHealth).catch(() => {});
 
@@ -123,12 +135,17 @@ export default function App() {
         configLoadedRef.current = true;
       });
 
-    api
-      .listVoices()
-      .then(setVoices)
-      .catch((err) => setToastError(err.message))
-      .finally(() => setLoadingVoices(false));
-  }, []);
+    refreshVoices();
+  }, [refreshVoices]);
+
+  // Automatically reload Online Edge TTS voices if internet reconnects while Notcher is open
+  useEffect(() => {
+    const handleOnline = () => {
+      refreshVoices();
+    };
+    window.addEventListener("online", handleOnline);
+    return () => window.removeEventListener("online", handleOnline);
+  }, [refreshVoices]);
 
   // Persist voice, caption, quality & aspect preferences gently
   useEffect(() => {
@@ -311,11 +328,9 @@ export default function App() {
   return (
     <div className="h-screen w-screen bg-[#0E0E10] text-zinc-50 flex flex-col overflow-hidden">
       <TopBar
-        health={health}
         video={video}
         aspectRatio={aspectRatio}
         outputQuality={outputQuality}
-        isLocalVoice={voiceSettings.voice.startsWith("local:")}
         onOpenFolder={() => api.openFolder(renderStatus?.output_path || health?.last_save_dir)}
       />
 
@@ -392,6 +407,7 @@ export default function App() {
                   previewState={previewVoiceState}
                   onChange={setVoiceSettings}
                   onTogglePreview={handleToggleVoicePreview}
+                  onRefreshVoices={refreshVoices}
                 />
               )}
               {activeTab === "background" && (
