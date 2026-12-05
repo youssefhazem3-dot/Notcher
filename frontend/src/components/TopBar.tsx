@@ -1,25 +1,49 @@
-import { FolderOpen } from "lucide-react";
-import type { AspectPreset, OutputQuality, VideoInfo } from "../types";
-import { computeOutputSpec } from "./BackgroundTab";
+import { Copy, Minus, Square, X } from "lucide-react";
+import { useEffect, useState } from "react";
 
-interface TopBarProps {
-  video: VideoInfo | null;
-  aspectRatio: AspectPreset;
-  outputQuality: OutputQuality;
-  onOpenFolder: () => void;
+interface WebViewBridge {
+  postMessage: (message: string) => void;
+  addEventListener: (type: "message", listener: (e: { data: unknown }) => void) => void;
+  removeEventListener: (type: "message", listener: (e: { data: unknown }) => void) => void;
 }
 
-export function TopBar({
-  video,
-  aspectRatio,
-  outputQuality,
-  onOpenFolder,
-}: TopBarProps) {
-  const spec = computeOutputSpec(video, outputQuality, aspectRatio);
+function getWebViewBridge(): WebViewBridge | null {
+  const w = window as unknown as { chrome?: { webview?: WebViewBridge } };
+  return w.chrome?.webview ?? null;
+}
+
+export function TopBar() {
+  const [isMaximized, setIsMaximized] = useState(false);
+  const bridge = getWebViewBridge();
+
+  useEffect(() => {
+    if (!bridge) return;
+    const onMsg = (e: { data: unknown }) => {
+      if (e.data === "window:maximized") setIsMaximized(true);
+      if (e.data === "window:normal") setIsMaximized(false);
+    };
+    bridge.addEventListener("message", onMsg);
+    bridge.postMessage("window:state");
+    return () => bridge.removeEventListener("message", onMsg);
+  }, [bridge]);
+
+  const handleDragStart = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (!bridge || e.button !== 0) return;
+    if ((e.target as HTMLElement).closest("button")) return;
+    if (e.detail === 2) {
+      bridge.postMessage("window:maximize");
+      return;
+    }
+    bridge.postMessage("window:drag");
+  };
+
   return (
-    <header className="h-12 shrink-0 px-5 border-b border-zinc-800/90 bg-[#0E0E10] flex items-center justify-between select-none">
-      {/* Brand mark */}
-      <div className="flex items-center gap-3">
+    <header
+      onMouseDown={handleDragStart}
+      className="h-12 shrink-0 pl-5 pr-2 border-b border-zinc-800/90 bg-[#0E0E10] flex items-center justify-between select-none"
+    >
+      {/* Big Notcher Icon + Big Wordmark */}
+      <div className="flex items-center gap-3 pointer-events-none">
         <div className="w-8 h-8 rounded-lg bg-amber-500 flex items-center justify-center shadow-[0_0_20px_rgba(245,158,11,0.22)]">
           <svg viewBox="0 0 24 24" className="w-5 h-5" fill="none">
             <path
@@ -40,31 +64,44 @@ export function TopBar({
         </span>
       </div>
 
-      {/* Right controls */}
-      <div className="flex items-center gap-2.5">
-        <div
-          className={`px-3 py-1.5 rounded-lg border text-xs font-medium transition-colors ${
-            video || aspectRatio !== "auto"
-              ? "bg-amber-500/10 border-amber-500/30 text-amber-300"
-              : "bg-[#18181B] border-zinc-800 text-zinc-300"
-          }`}
-        >
-          {aspectRatio !== "auto"
-            ? `Aspect: ${spec.aspectLabel} (${spec.w}×${spec.h})`
-            : video
-            ? `Auto-Aspect: ${spec.aspectLabel} (${spec.w}×${spec.h})`
-            : "Auto-Aspect Active"}
-        </div>
+      {/* Clean Window Controls (Minimize / Maximize / Close) */}
+      {bridge && (
+        <div className="flex items-center gap-0.5">
+          <button
+            type="button"
+            onClick={() => bridge.postMessage("window:minimize")}
+            title="Minimize"
+            aria-label="Minimize"
+            className="w-10 h-9 rounded-lg text-zinc-400 hover:text-zinc-100 hover:bg-zinc-800/80 flex items-center justify-center transition-colors cursor-pointer"
+          >
+            <Minus className="w-4 h-4" />
+          </button>
 
-        <button
-          type="button"
-          onClick={onOpenFolder}
-          title="Open last export folder"
-          className="w-9 h-8 rounded-lg bg-[#18181B] border border-zinc-800 hover:border-zinc-700 hover:bg-zinc-800/80 text-zinc-300 hover:text-zinc-100 flex items-center justify-center transition-colors cursor-pointer"
-        >
-          <FolderOpen className="w-4 h-4" />
-        </button>
-      </div>
+          <button
+            type="button"
+            onClick={() => bridge.postMessage("window:maximize")}
+            title={isMaximized ? "Restore" : "Maximize"}
+            aria-label={isMaximized ? "Restore" : "Maximize"}
+            className="w-10 h-9 rounded-lg text-zinc-400 hover:text-zinc-100 hover:bg-zinc-800/80 flex items-center justify-center transition-colors cursor-pointer"
+          >
+            {isMaximized ? (
+              <Copy className="w-3.5 h-3.5 -scale-x-100" />
+            ) : (
+              <Square className="w-3.5 h-3.5" />
+            )}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => bridge.postMessage("window:close")}
+            title="Close"
+            aria-label="Close"
+            className="w-10 h-9 rounded-lg text-zinc-400 hover:text-white hover:bg-rose-600/90 flex items-center justify-center transition-colors cursor-pointer"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
     </header>
   );
 }

@@ -28,7 +28,6 @@ using System.Net;
 using System.Net.Sockets;
 using System.Reflection;
 using System.Runtime.InteropServices;
-using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
 using Microsoft.Web.WebView2.Core;
@@ -36,6 +35,34 @@ using Microsoft.Web.WebView2.WinForms;
 
 internal static class NativeWin32
 {
+    public const int WM_NCCALCSIZE = 0x0083;
+    public const int WM_NCHITTEST = 0x0084;
+    public const int WM_NCLBUTTONDOWN = 0x00A1;
+    public const int HTCAPTION = 2;
+    public const int HTLEFT = 10;
+    public const int HTRIGHT = 11;
+    public const int HTTOP = 12;
+    public const int HTTOPLEFT = 13;
+    public const int HTTOPRIGHT = 14;
+    public const int HTBOTTOM = 15;
+    public const int HTBOTTOMLEFT = 16;
+    public const int HTBOTTOMRIGHT = 17;
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct RECT
+    {
+        public int Left, Top, Right, Bottom;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct NCCALCSIZE_PARAMS
+    {
+        public RECT rgrc0;
+        public RECT rgrc1;
+        public RECT rgrc2;
+        public IntPtr lppos;
+    }
+
     [DllImport("shell32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     public static extern int SetCurrentProcessExplicitAppUserModelID(string appId);
 
@@ -48,16 +75,21 @@ internal static class NativeWin32
     [DllImport("user32.dll")]
     public static extern bool SetProcessDPIAware();
 
-    public static void EnableDarkTitleBar(IntPtr hwnd)
+    [DllImport("user32.dll")]
+    public static extern bool ReleaseCapture();
+
+    [DllImport("user32.dll")]
+    public static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam);
+
+    public static void ApplyWin11Chrome(IntPtr hwnd)
     {
         try
         {
             int useDark = 1;
-            // DWMWA_USE_IMMERSIVE_DARK_MODE = 20 (Win11 / Win10 20H1+), fallback 19
-            if (DwmSetWindowAttribute(hwnd, 20, ref useDark, sizeof(int)) != 0)
-            {
-                DwmSetWindowAttribute(hwnd, 19, ref useDark, sizeof(int));
-            }
+            DwmSetWindowAttribute(hwnd, 20, ref useDark, sizeof(int));
+            // DWMWA_WINDOW_CORNER_PREFERENCE = 33, DWMWCP_ROUND = 2
+            int round = 2;
+            DwmSetWindowAttribute(hwnd, 33, ref round, sizeof(int));
         }
         catch { }
     }
@@ -65,24 +97,25 @@ internal static class NativeWin32
 
 internal sealed class NotcherForm : Form
 {
-    private readonly string _baseDir;
     private readonly int _port;
     private readonly Process _serverProc;
     private readonly WebView2 _webView;
     private readonly Label _loadingLabel;
+    private const int RESIZE_BORDER = 6;
 
     public NotcherForm(string baseDir, int port, Process serverProc)
     {
-        _baseDir = baseDir;
         _port = port;
         _serverProc = serverProc;
 
-        Text = "Notcher — Novel Video Studio";
+        Text = "Notcher";
         Width = 1380;
         Height = 860;
-        MinimumSize = new Size(1060, 680);
+        MinimumSize = new Size(1060, 660);
         StartPosition = FormStartPosition.CenterScreen;
         BackColor = Color.FromArgb(14, 14, 16);
+        FormBorderStyle = FormBorderStyle.Sizable;
+        Padding = new Padding(0);
 
         try
         {
@@ -100,7 +133,7 @@ internal sealed class NotcherForm : Form
 
         _loadingLabel = new Label
         {
-            Text = "Starting Notcher Studio...",
+            Text = "Starting Notcher...",
             ForeColor = Color.FromArgb(245, 158, 11),
             BackColor = Color.FromArgb(14, 14, 16),
             Font = new Font("Segoe UI", 12f, FontStyle.Bold),
@@ -117,9 +150,95 @@ internal sealed class NotcherForm : Form
         };
         Controls.Add(_webView);
 
-        HandleCreated += (s, e) => NativeWin32.EnableDarkTitleBar(Handle);
+        HandleCreated += (s, e) => NativeWin32.ApplyWin11Chrome(Handle);
         Shown += async (s, e) => await InitAsync();
+        SizeChanged += (s, e) => NotifyWindowState();
         FormClosed += (s, e) => StopServer();
+    }
+
+    protected override void WndProc(ref Message m)
+    {
+        if (m.Msg == NativeWin32.WM_NCCALCSIZE && m.WParam != IntPtr.Zero)
+        {
+            // Remove standard OS title bar while keeping native Win11 resize, snap & rounded corners
+            if (WindowState == FormWindowState.Maximized)
+            {
+                var nccsp = (NativeWin32.NCCALCSIZE_PARAMS)Marshal.PtrToStructure(
+                    m.LParam,
+                    typeof(NativeWin32.NCCALCSIZE_PARAMS)
+                );
+                Rectangle wa = Screen.FromHandle(Handle).WorkingArea;
+                nccsp.rgrc0.Left = wa.Left;
+                nccsp.rgrc0.Top = wa.Top;
+                nccsp.rgrc0.Right = wa.Right;
+                nccsp.rgrc0.Bottom = wa.Bottom;
+                Marshal.StructureToPtr(nccsp, m.LParam, false);
+            }
+            m.Result = IntPtr.Zero;
+            return;
+        }
+
+        if (m.Msg == NativeWin32.WM_NCHITTEST && WindowState == FormWindowState.Normal)
+        {
+            Point pt = PointToClient(new Point(m.LParam.ToInt32()));
+            bool left = pt.X <= RESIZE_BORDER;
+            bool right = pt.X >= ClientSize.Width - RESIZE_BORDER;
+            bool top = pt.Y <= RESIZE_BORDER;
+            bool bottom = pt.Y >= ClientSize.Height - RESIZE_BORDER;
+
+            if (top && left) { m.Result = (IntPtr)NativeWin32.HTTOPLEFT; return; }
+            if (top && right) { m.Result = (IntPtr)NativeWin32.HTTOPRIGHT; return; }
+            if (bottom && left) { m.Result = (IntPtr)NativeWin32.HTBOTTOMLEFT; return; }
+            if (bottom && right) { m.Result = (IntPtr)NativeWin32.HTBOTTOMRIGHT; return; }
+            if (left) { m.Result = (IntPtr)NativeWin32.HTLEFT; return; }
+            if (right) { m.Result = (IntPtr)NativeWin32.HTRIGHT; return; }
+            if (top) { m.Result = (IntPtr)NativeWin32.HTTOP; return; }
+            if (bottom) { m.Result = (IntPtr)NativeWin32.HTBOTTOM; return; }
+        }
+
+        base.WndProc(ref m);
+    }
+
+    private void NotifyWindowState()
+    {
+        try
+        {
+            if (_webView.CoreWebView2 != null)
+            {
+                string state = WindowState == FormWindowState.Maximized ? "maximized" : "normal";
+                _webView.CoreWebView2.PostWebMessageAsString("window:" + state);
+            }
+        }
+        catch { }
+    }
+
+    private void HandleWebMessage(object sender, CoreWebView2WebMessageReceivedEventArgs e)
+    {
+        string msg = e.TryGetWebMessageAsString();
+        if (msg == "window:minimize")
+        {
+            WindowState = FormWindowState.Minimized;
+        }
+        else if (msg == "window:maximize")
+        {
+            WindowState = WindowState == FormWindowState.Maximized
+                ? FormWindowState.Normal
+                : FormWindowState.Maximized;
+            NotifyWindowState();
+        }
+        else if (msg == "window:close")
+        {
+            Close();
+        }
+        else if (msg == "window:drag")
+        {
+            NativeWin32.ReleaseCapture();
+            NativeWin32.SendMessage(Handle, NativeWin32.WM_NCLBUTTONDOWN, (IntPtr)NativeWin32.HTCAPTION, IntPtr.Zero);
+        }
+        else if (msg == "window:state")
+        {
+            NotifyWindowState();
+        }
     }
 
     private async Task InitAsync()
@@ -143,6 +262,7 @@ internal sealed class NotcherForm : Form
             _webView.CoreWebView2.Settings.IsStatusBarEnabled = false;
             _webView.CoreWebView2.Settings.IsZoomControlEnabled = false;
             _webView.CoreWebView2.Settings.AreDefaultContextMenusEnabled = true;
+            _webView.CoreWebView2.WebMessageReceived += HandleWebMessage;
 
             bool ready = await serverReadyTask;
             if (!ready)
@@ -160,6 +280,7 @@ internal sealed class NotcherForm : Form
             _webView.Source = new Uri("http://127.0.0.1:" + _port + "/");
             _webView.Visible = true;
             _loadingLabel.Visible = false;
+            NotifyWindowState();
         }
         catch (Exception ex)
         {
@@ -277,7 +398,6 @@ internal static class NotcherApp
         RunHostWindow(baseDir, port, serverProc);
     }
 
-    // Separate method so WebView2 types resolve AFTER AssemblyResolve is hooked
     private static void RunHostWindow(string baseDir, int port, Process serverProc)
     {
         using (var form = new NotcherForm(baseDir, port, serverProc))
@@ -323,4 +443,4 @@ $outExe = Join-Path $root "Notcher.exe"
     $srcPath
 
 Remove-Item $srcPath -Force
-Write-Output "Built native WebView2 desktop host: $outExe ($((Get-Item $outExe).Length) bytes)"
+Write-Output "Built frameless native WebView2 host: $outExe ($((Get-Item $outExe).Length) bytes)"

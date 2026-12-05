@@ -327,12 +327,7 @@ export default function App() {
 
   return (
     <div className="h-screen w-screen bg-[#0E0E10] text-zinc-50 flex flex-col overflow-hidden">
-      <TopBar
-        video={video}
-        aspectRatio={aspectRatio}
-        outputQuality={outputQuality}
-        onOpenFolder={() => api.openFolder(renderStatus?.output_path || health?.last_save_dir)}
-      />
+      <TopBar />
 
       {toastError && (
         <div className="mx-6 mt-3 px-3.5 py-2 rounded-xl bg-rose-500/12 border border-rose-500/30 text-xs text-rose-200 flex items-center justify-between shrink-0">
