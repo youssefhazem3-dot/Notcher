@@ -1,13 +1,22 @@
 import type {
+  AISettings,
+  AnalyzeCastResponse,
   AspectPreset,
   CaptionSettings,
+  DiscoverModelsResponse,
+  GenerateSceneImageResponse,
+  MediaFitMode,
+  MediaTimelinePayloadItem,
+  MediaTransition,
   OutputQuality,
+  PlanScenesResponse,
   RenderStatus,
   SavedConfig,
   SystemHealth,
   VideoInfo,
   VoiceInfo,
   VoiceSettings,
+  VoiceSource,
 } from "./types";
 
 async function jsonFetch<T>(url: string, init?: RequestInit): Promise<T> {
@@ -38,6 +47,9 @@ export const api = {
     caption_settings?: CaptionSettings;
     output_quality?: OutputQuality;
     aspect_ratio?: AspectPreset;
+    media_fit_mode?: MediaFitMode;
+    media_transition?: MediaTransition;
+    ai_settings?: AISettings;
   }) =>
     jsonFetch<SavedConfig>("/api/config", {
       method: "POST",
@@ -45,6 +57,20 @@ export const api = {
     }),
 
   listVoices: () => jsonFetch<VoiceInfo[]>("/api/voices"),
+
+  analyzeCast: (
+    text: string,
+    narratorVoice: string,
+    sourcePreference?: VoiceSource
+  ) =>
+    jsonFetch<AnalyzeCastResponse>("/api/voices/analyze-cast", {
+      method: "POST",
+      body: JSON.stringify({
+        text,
+        narrator_voice: narratorVoice,
+        source_preference: sourcePreference ?? null,
+      }),
+    }),
 
   previewVoice: async (text: string, voice: VoiceSettings): Promise<Blob> => {
     const res = await fetch("/api/voices/preview", {
@@ -55,6 +81,9 @@ export const api = {
         voice: voice.voice,
         speed: voice.speed,
         pitch: voice.pitch,
+        skip_speaker_tags: voice.skip_speaker_tags ?? true,
+        normalize_novel_text: voice.normalize_novel_text ?? true,
+        expressive_prosody: voice.expressive_prosody ?? true,
       }),
     });
     if (!res.ok) {
@@ -69,6 +98,11 @@ export const api = {
     }
     return res.blob();
   },
+
+  openMediaDialog: () =>
+    jsonFetch<{ cancelled: boolean; items: VideoInfo[] }>("/api/dialogs/open-media", {
+      method: "POST",
+    }),
 
   openVideoDialog: () =>
     jsonFetch<{ cancelled: boolean; video?: VideoInfo }>("/api/dialogs/open-video", {
@@ -105,7 +139,11 @@ export const api = {
   startRender: (payload: {
     title: string;
     text: string;
-    video_path: string;
+    video_path?: string | null;
+    media_items: MediaTimelinePayloadItem[];
+    media_fit_mode: MediaFitMode;
+    media_transition: MediaTransition;
+    transition_duration?: number;
     output_path: string;
     output_quality: OutputQuality;
     aspect_ratio: AspectPreset;
@@ -137,4 +175,38 @@ export const api = {
   pingLifecycle: () => {
     fetch("/api/lifecycle/ping", { method: "POST" }).catch(() => {});
   },
+
+  discoverAIModels: (payload: {
+    role: "text" | "image";
+    provider: string;
+    base_url?: string;
+    api_key?: string;
+  }) =>
+    jsonFetch<DiscoverModelsResponse>("/api/ai/discover-models", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  planScenes: (payload: {
+    title: string;
+    text: string;
+    estimated_duration_sec: number;
+    aspect_ratio: AspectPreset;
+    ai: AISettings;
+  }) =>
+    jsonFetch<PlanScenesResponse>("/api/ai/plan-scenes", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  generateSceneImage: (payload: {
+    scene_id: string;
+    prompt: string;
+    aspect_ratio: AspectPreset;
+    ai: AISettings;
+  }) =>
+    jsonFetch<GenerateSceneImageResponse>("/api/ai/generate-image", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
 };

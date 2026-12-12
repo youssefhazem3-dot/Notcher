@@ -266,22 +266,149 @@ class LocalTTSProvider:
         raise ValueError(f"Unknown local voice id: {voice_id}")
 
     async def synthesize_preview(self, text: str, settings: VoiceSettings) -> bytes:
-        from backend.services.tts import _prepare_tts_input, extract_preview_sentence
+        import tempfile
+        from backend.services.novel_parser import parse_novel_paragraph
+        from backend.services.tts import (
+            _stretch_tilde_words_in_mp3,
+            extract_preview_sentence,
+            interpolate_sentence_words,
+        )
 
         ffmpeg = find_ffmpeg()
         if not ffmpeg:
             raise RuntimeError("FFmpeg not found.")
 
-        sample_text = _prepare_tts_input(extract_preview_sentence(text))
-        if not sample_text:
-            sample_text = "He stepped into the silent hall."
+        raw_sample = extract_preview_sentence(text)
+        parsed = parse_novel_paragraph(raw_sample, settings)
+        sample_text = parsed.tts_text or "He stepped into the silent hall."
+        eff_speed = max(0.75, min(1.5, settings.speed + parsed.speed_delta))
+        eff_pitch = max(-15, min(15, settings.pitch + parsed.pitch_delta))
+        eff_settings = settings.model_copy(update={"speed": eff_speed, "pitch": eff_pitch})
 
-        def run() -> bytes:
-            samples, sr = self._synth_text_samples(sample_text, settings)
+        def run() -> tuple[bytes, float]:
+            samples, sr = self._synth_text_samples(sample_text, eff_settings)
             wav_bytes = _float32_to_wav_bytes(samples, sr)
-            return _encode_wav_to_audio(ffmpeg, wav_bytes, settings.pitch, sr)
+            mp3_bytes = _encode_wav_to_audio(ffmpeg, wav_bytes, eff_pitch, sr)
+            return mp3_bytes, len(samples) / float(sr)
 
-        return await asyncio.to_thread(run)
+        mp3_bytes, est_dur = await asyncio.to_thread(run)
+        if settings.normalize_novel_text and "~" in parsed.display_body and mp3_bytes:
+            with tempfile.TemporaryDirectory(prefix="notcher_lprev_") as td:
+                tmp_mp3 = Path(td) / "preview.mp3"
+                tmp_mp3.write_bytes(mp3_bytes)
+                dur = probe_audio_duration(str(tmp_mp3)) or est_dur
+                words = interpolate_sentence_words(parsed.display_body, 0.0, dur)
+                await _stretch_tilde_words_in_mp3(tmp_mp3, words, dur, enabled=True)
+                return tmp_mp3.read_bytes()
+        return mp3_bytes
+
+    async def synthesize_segment_mp3(
+        self,
+        display_text: str,
+        tts_text: str,
+        display_prefix: str,
+        settings: VoiceSettings,
+        out_mp3: Path,
+        paragraph_id: int = 0,
+        is_title: bool = False,
+        cancel_event: Optional[asyncio.Event] = None,
+    ):
+        """Synthesize one segment locally (Kokoro/Piper) to 24kHz MP3 with per-segment voice/speed/pitch."""
+        from backend.services.novel_parser import normalize_novel_text_for_tts
+        from backend.services.tts import (
+            WordTiming,
+            _has_speakable_text,
+            _stretch_tilde_words_in_mp3,
+            interpolate_sentence_words,
+            prepend_silent_prefix,
+        )
+
+        ffmpeg = find_ffmpeg()
+        if not ffmpeg:
+            raise RuntimeError("FFmpeg not found.")
+
+        def run_seg() -> tuple[list[WordTiming], float]:
+            if cancel_event and cancel_event.is_set():
+                raise asyncio.CancelledError("Render cancelled.")
+
+            if is_title:
+                speak = tts_text.strip()
+                if not _has_speakable_text(speak):
+                    return [], 0.0
+                samples, sr = self._synth_text_samples(speak, settings)
+                wav_bytes = _float32_to_wav_bytes(samples, sr)
+                _encode_wav_to_audio(ffmpeg, wav_bytes, settings.pitch, sr, out_format="mp3", out_path=out_mp3)
+                dur = probe_audio_duration(str(out_mp3)) or (len(samples) / float(sr))
+                return [], dur
+
+            # Sentence-level synthesis keeps exact millisecond sync at every sentence boundary
+            sentences = _split_into_sentences(display_text)
+            if not sentences:
+                return [], 0.0
+
+            seg_audio: list[np.ndarray] = []
+            seg_words: list[WordTiming] = []
+            sr = 24000
+            cursor = 0.0
+
+            for s_idx, sent in enumerate(sentences):
+                if cancel_event and cancel_event.is_set():
+                    raise asyncio.CancelledError("Render cancelled.")
+                speak_sent = normalize_novel_text_for_tts(sent, enabled=settings.normalize_novel_text)
+                if not _has_speakable_text(speak_sent):
+                    continue
+                samples, sr = self._synth_text_samples(speak_sent, settings)
+                dur = len(samples) / float(sr)
+                if dur <= 0.01:
+                    continue
+
+                # Align timings back onto exact verbatim sentence text
+                sent_words = interpolate_sentence_words(sent, cursor, dur)
+                for w in sent_words:
+                    seg_words.append(
+                        WordTiming(
+                            text=w.text,
+                            start=w.start,
+                            end=w.end,
+                            paragraph_id=paragraph_id,
+                        )
+                    )
+                seg_audio.append(samples)
+                cursor += dur
+
+                if s_idx < len(sentences) - 1:
+                    gap = np.zeros(int(round(sr * SENTENCE_PAUSE_SEC)), dtype=np.float32)
+                    seg_audio.append(gap)
+                    cursor += len(gap) / float(sr)
+
+            if not seg_audio:
+                return [], 0.0
+
+            combined = np.concatenate(seg_audio)
+            wav_bytes = _float32_to_wav_bytes(combined, sr)
+            _encode_wav_to_audio(ffmpeg, wav_bytes, settings.pitch, sr, out_format="mp3", out_path=out_mp3)
+            actual_dur = probe_audio_duration(str(out_mp3)) or cursor
+
+            # Rescale word timings softly if MP3 encoder padding shifted total length slightly
+            if actual_dur > 0 and cursor > 0 and abs(actual_dur - cursor) > 0.04:
+                scale = actual_dur / cursor
+                for w in seg_words:
+                    w.start *= scale
+                    w.end *= scale
+
+            return seg_words, actual_dur
+
+        seg_words, actual_dur = await asyncio.to_thread(run_seg)
+        if not is_title and seg_words and "~" in display_text:
+            seg_words, actual_dur = await _stretch_tilde_words_in_mp3(
+                out_mp3,
+                seg_words,
+                actual_dur,
+                enabled=settings.normalize_novel_text,
+            )
+        if not is_title and seg_words:
+            seg_words = prepend_silent_prefix(seg_words, display_prefix, paragraph_id)
+        return seg_words, actual_dur
 
     async def synthesize_chapter(
         self,

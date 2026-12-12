@@ -6,8 +6,26 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
+from PIL import Image, ImageOps
+
 from backend.models import AspectPreset, Orientation, OutputQuality, VideoInfo
 from backend.services.ffmpeg_locator import find_ffprobe
+
+IMAGE_EXTENSIONS: frozenset[str] = frozenset({
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".webp",
+    ".bmp",
+    ".tif",
+    ".tiff",
+})
+
+DEFAULT_IMAGE_DURATION_SEC = 6.0
+
+
+def is_image_path(path: str | Path) -> bool:
+    return Path(path).suffix.lower() in IMAGE_EXTENSIONS
 
 
 COMMON_ASPECTS: list[tuple[float, str]] = [
@@ -146,10 +164,45 @@ def compute_target_dimensions(
     return out_w, out_h
 
 
+def probe_image_info(image_path: str) -> VideoInfo:
+    path = Path(image_path)
+    if not path.exists():
+        raise FileNotFoundError(f"Image file not found: {image_path}")
+
+    with Image.open(path) as img:
+        transposed = ImageOps.exif_transpose(img)
+        raw_w, raw_h = transposed.size
+
+    if raw_w <= 0 or raw_h <= 0:
+        raise ValueError("Could not determine image resolution.")
+
+    width, height = compute_effective_dimensions(raw_w, raw_h, 0)
+    orientation = classify_orientation(width, height)
+    aspect_label = format_aspect_label(width, height)
+
+    return VideoInfo(
+        path=str(path.resolve()),
+        filename=path.name,
+        media_type="image",
+        width=width,
+        height=height,
+        aspect_ratio=round(width / height, 4),
+        aspect_label=aspect_label,
+        orientation=orientation,
+        duration=DEFAULT_IMAGE_DURATION_SEC,
+        fps=30.0,
+        suggested_words_per_chunk=suggested_words_for_orientation(orientation),
+        suggested_font_size=100,
+    )
+
+
 def probe_video_info(video_path: str) -> VideoInfo:
     path = Path(video_path)
     if not path.exists():
-        raise FileNotFoundError(f"Video file not found: {video_path}")
+        raise FileNotFoundError(f"Media file not found: {video_path}")
+
+    if is_image_path(path):
+        return probe_image_info(str(path))
 
     ffprobe = find_ffprobe()
     if not ffprobe:

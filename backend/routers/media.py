@@ -11,9 +11,11 @@ from fastapi import APIRouter, File, HTTPException, Query, Request, Response, Up
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
+from PIL import Image, ImageOps
+
 from backend.models import VideoInfo
 from backend.services.ffmpeg_locator import find_ffmpeg
-from backend.services.video_probe import probe_video_info
+from backend.services.video_probe import is_image_path, probe_video_info
 
 router = APIRouter(prefix="/media", tags=["media"])
 
@@ -39,19 +41,19 @@ async def probe_media(req: ProbeRequest) -> VideoInfo:
 
 @router.post("/upload", response_model=VideoInfo)
 async def upload_media(file: UploadFile = File(...)) -> VideoInfo:
-    """Drag-and-drop fallback when user drops a video directly onto the preview stage."""
-    safe_name = Path(file.filename or "background.mp4").name
-    dest = UPLOAD_CACHE_DIR / safe_name
+    """Drag-and-drop fallback when user drops a video or image directly onto the preview stage."""
+    orig_name = Path(file.filename or "background.mp4").name
+    data = await file.read()
+    digest = hashlib.md5(data).hexdigest()[:8]
+    stem = Path(orig_name).stem[:64] or "media"
+    suffix = Path(orig_name).suffix or ".mp4"
+    dest = UPLOAD_CACHE_DIR / f"{stem}_{digest}{suffix}"
     try:
-        with dest.open("wb") as out:
-            while True:
-                chunk = await file.read(1024 * 1024)
-                if not chunk:
-                    break
-                out.write(chunk)
-        return await asyncio.to_thread(probe_video_info, str(dest))
+        dest.write_bytes(data)
+        info = await asyncio.to_thread(probe_video_info, str(dest))
+        return info.model_copy(update={"filename": orig_name})
     except Exception as exc:
-        raise HTTPException(status_code=400, detail=f"Could not read dropped video: {exc}")
+        raise HTTPException(status_code=400, detail=f"Could not read dropped media: {exc}")
 
 
 @router.get("/stream")
@@ -62,7 +64,9 @@ async def stream_media(request: Request, path: str = Query(...)):
 
     file_size = target.stat().st_size
     content_type, _ = mimetypes.guess_type(str(target))
-    media_type = content_type or "video/mp4"
+    if not content_type and target.suffix.lower() == ".webp":
+        content_type = "image/webp"
+    media_type = content_type or ("image/jpeg" if is_image_path(target) else "video/mp4")
 
     range_header = request.headers.get("range")
     if not range_header:
@@ -126,46 +130,61 @@ async def stream_media(request: Request, path: str = Query(...)):
 async def media_thumbnail(path: str = Query(...)) -> Response:
     target = Path(path)
     if not target.exists() or not target.is_file():
-        raise HTTPException(status_code=404, detail="Video file not found")
-
-    ffmpeg = find_ffmpeg()
-    if not ffmpeg:
-        raise HTTPException(status_code=503, detail="FFmpeg missing")
+        raise HTTPException(status_code=404, detail="Media file not found")
 
     stat = target.stat()
     key = hashlib.md5(f"{target.resolve()}:{stat.st_mtime_ns}:{stat.st_size}".encode()).hexdigest()
     thumb_path = THUMB_CACHE_DIR / f"{key}.jpg"
 
     if not thumb_path.exists():
-        def extract() -> bool:
-            cmd = [
-                ffmpeg,
-                "-y",
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-ss",
-                "0.5",
-                "-i",
-                str(target),
-                "-frames:v",
-                "1",
-                "-vf",
-                "scale='min(320,iw)':-2",
-                "-q:v",
-                "4",
-                str(thumb_path),
-            ]
-            creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-            res = subprocess.run(cmd, capture_output=True, timeout=10, creationflags=creationflags)
-            if res.returncode != 0 or not thumb_path.exists():
-                # Retry at t=0 for ultra-short clips
-                cmd[6] = "0"
-                res = subprocess.run(cmd, capture_output=True, timeout=10, creationflags=creationflags)
-            return res.returncode == 0 and thumb_path.exists()
+        if is_image_path(target):
+            def extract_image_thumb() -> bool:
+                try:
+                    with Image.open(target) as img:
+                        im = ImageOps.exif_transpose(img).convert("RGB")
+                        im.thumbnail((320, 320), Image.Resampling.LANCZOS)
+                        im.save(thumb_path, format="JPEG", quality=85)
+                    return thumb_path.exists()
+                except Exception:
+                    return False
 
-        ok = await asyncio.to_thread(extract)
-        if not ok:
-            raise HTTPException(status_code=500, detail="Could not extract video thumbnail")
+            ok = await asyncio.to_thread(extract_image_thumb)
+            if not ok:
+                raise HTTPException(status_code=500, detail="Could not generate image thumbnail")
+        else:
+            ffmpeg = find_ffmpeg()
+            if not ffmpeg:
+                raise HTTPException(status_code=503, detail="FFmpeg missing")
+
+            def extract() -> bool:
+                cmd = [
+                    ffmpeg,
+                    "-y",
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-ss",
+                    "0.5",
+                    "-i",
+                    str(target),
+                    "-frames:v",
+                    "1",
+                    "-vf",
+                    "scale='min(320,iw)':-2",
+                    "-q:v",
+                    "4",
+                    str(thumb_path),
+                ]
+                creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                res = subprocess.run(cmd, capture_output=True, timeout=10, creationflags=creationflags)
+                if res.returncode != 0 or not thumb_path.exists():
+                    # Retry at t=0 for ultra-short clips
+                    cmd[6] = "0"
+                    res = subprocess.run(cmd, capture_output=True, timeout=10, creationflags=creationflags)
+                return res.returncode == 0 and thumb_path.exists()
+
+            ok = await asyncio.to_thread(extract)
+            if not ok:
+                raise HTTPException(status_code=500, detail="Could not extract video thumbnail")
 
     return Response(content=thumb_path.read_bytes(), media_type="image/jpeg")

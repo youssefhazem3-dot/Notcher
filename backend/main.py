@@ -18,7 +18,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
-from backend.routers import media, render, system, voices
+from backend.routers import ai, media, render, system, voices
 from backend.services.ffmpeg_locator import FONTS_DIR, PROJECT_ROOT
 from backend.services.renderer import render_manager
 
@@ -38,6 +38,7 @@ app.include_router(system.router, prefix="/api")
 app.include_router(voices.router, prefix="/api")
 app.include_router(media.router, prefix="/api")
 app.include_router(render.router, prefix="/api")
+app.include_router(ai.router, prefix="/api")
 
 if FONTS_DIR.exists():
     app.mount("/assets/fonts", StaticFiles(directory=str(FONTS_DIR)), name="fonts")

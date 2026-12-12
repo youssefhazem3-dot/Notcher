@@ -107,6 +107,11 @@ def group_words_into_batches(
             buf = []
 
         buf.append(w)
+        if getattr(w, "silent_label", False):
+            # Never split a batch immediately after a silent speaker prefix (e.g. "Meili:")
+            continue
+
+        spoken_count = sum(1 for item in buf if not getattr(item, "silent_label", False))
         text = w.text.strip()
         is_sentence_end = text.endswith(sentence_endings)
         is_clause_pause = text.endswith(clause_endings)
@@ -123,15 +128,15 @@ def group_words_into_batches(
         should_break = False
         if next_is_new_para or narrator_pause:
             should_break = True
-        elif len(buf) >= target:
+        elif spoken_count >= target:
             should_break = True
         elif preset == "reading_block":
-            if is_sentence_end and len(buf) >= max(4, target // 2):
+            if is_sentence_end and spoken_count >= max(4, target // 2):
                 should_break = True
         else:
-            if is_sentence_end and len(buf) >= max(2, target // 2):
+            if is_sentence_end and spoken_count >= max(2, target // 2):
                 should_break = True
-            elif is_clause_pause and len(buf) >= max(3, int(target * 0.75)):
+            elif is_clause_pause and spoken_count >= max(3, int(target * 0.75)):
                 should_break = True
 
         if should_break:
@@ -304,10 +309,15 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             events.append(f"Dialogue: 0,{start_ts},{end_ts},Default,,0,0,0,,{{{pos_tag}\\fad(60,60)}}{body}")
         else:
             use_pop = settings.preset == "karaoke" and not settings.backdrop and not lang.rtl
-            for active_idx, word in enumerate(batch.words):
-                ev_start = word.start if active_idx > 0 else batch.start
-                if active_idx + 1 < len(batch.words):
-                    ev_end = batch.words[active_idx + 1].start
+            spoken_indices = [i for i, w in enumerate(batch.words) if not getattr(w, "silent_label", False)]
+            if not spoken_indices:
+                spoken_indices = list(range(len(batch.words)))
+
+            for pos_idx, active_idx in enumerate(spoken_indices):
+                word = batch.words[active_idx]
+                ev_start = word.start if pos_idx > 0 else batch.start
+                if pos_idx + 1 < len(spoken_indices):
+                    ev_end = batch.words[spoken_indices[pos_idx + 1]].start
                 else:
                     ev_end = batch.end
                 ev_end = max(ev_end, ev_start + 0.04)

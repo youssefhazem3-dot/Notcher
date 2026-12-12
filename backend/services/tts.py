@@ -27,6 +27,7 @@ class WordTiming:
     start: float
     end: float
     paragraph_id: int = 0
+    silent_label: bool = False
 
 
 @dataclass
@@ -44,6 +45,36 @@ class _TTSSegment:
     paragraph_id: int
     pause_after: float
     is_title: bool = False
+    display_prefix: str = ""
+    tts_text: str = ""
+    speaker: Optional[str] = None
+    voice_id: str = ""
+    speed: float = 1.0
+    pitch: int = 0
+
+
+def prepend_silent_prefix(
+    words: list[WordTiming],
+    display_prefix: str,
+    paragraph_id: int,
+) -> list[WordTiming]:
+    """Prepend a silent speaker tag (e.g. 'Meili:') to caption words without speaking it aloud."""
+    prefix = (display_prefix or "").strip()
+    if not prefix or not words:
+        return words
+    first_start = words[0].start
+    prefix_tokens = [tok for tok in prefix.split() if tok]
+    prefix_words = [
+        WordTiming(
+            text=tok,
+            start=first_start,
+            end=first_start,
+            paragraph_id=paragraph_id,
+            silent_label=True,
+        )
+        for tok in prefix_tokens
+    ]
+    return [*prefix_words, *words]
 
 
 # Curated top famous / highest-quality voices per language (keeps voice picker crisp & uncluttered)
@@ -214,18 +245,50 @@ def _prepare_tts_input(text: str) -> str:
     return cleaned
 
 
-def _build_segments(text: str, title: str = "", max_chars: int = 1800) -> list[_TTSSegment]:
+def _build_segments(
+    text: str,
+    title: str = "",
+    max_chars: int = 1800,
+    settings: Optional[VoiceSettings] = None,
+    available_voices: Optional[list[VoiceInfo]] = None,
+) -> list[_TTSSegment]:
+    from backend.services.novel_parser import (
+        analyze_chapter_characters,
+        normalize_novel_text_for_tts,
+        parse_novel_paragraph,
+    )
+
+    eff_settings = settings or VoiceSettings()
     segments: list[_TTSSegment] = []
     clean_title = " ".join((title or "").strip().split())
     if clean_title and _has_speakable_text(clean_title):
+        title_tts = normalize_novel_text_for_tts(clean_title, enabled=eff_settings.normalize_novel_text)
         segments.append(
             _TTSSegment(
                 text=clean_title,
                 paragraph_id=-1,
                 pause_after=TITLE_PAUSE_SECONDS,
                 is_title=True,
+                display_prefix="",
+                tts_text=title_tts or clean_title,
+                speaker=None,
+                voice_id=eff_settings.voice,
+                speed=eff_settings.speed,
+                pitch=eff_settings.pitch,
             )
         )
+
+    # Resolve automatic character voice map (explicit user overrides always win!)
+    auto_cast_map: dict[str, str] = {}
+    if eff_settings.auto_cast_voices and available_voices:
+        detected_chars, _, _ = analyze_chapter_characters(text, eff_settings.voice, available_voices)
+        for ch in detected_chars:
+            if ch.suggested_voice:
+                auto_cast_map[ch.name.lower()] = ch.suggested_voice
+
+    user_cast_map: dict[str, str] = {
+        k.strip().lower(): v for k, v in (eff_settings.character_voices or {}).items() if k.strip() and v
+    }
 
     raw_paragraphs = split_into_paragraphs(text)
     # Filter out pure decorative scene-break dividers (e.g. "△▼△▼△▼△", "***", "---", "※ ※ ※", "[……]")
@@ -240,10 +303,27 @@ def _build_segments(text: str, title: str = "", max_chars: int = 1800) -> list[_
         speakable_paras.append((para, PARAGRAPH_PAUSE_SECONDS))
 
     for p_idx, (para, para_pause) in enumerate(speakable_paras):
-        sub_parts = _split_long_paragraph(para, max_chars=max_chars)
+        parsed = parse_novel_paragraph(para, eff_settings)
+        if not _has_speakable_text(parsed.tts_text):
+            continue
+
+        # Pick voice for this paragraph
+        resolved_voice = eff_settings.voice
+        if parsed.speaker:
+            skey = parsed.speaker.strip().lower()
+            if skey in user_cast_map:
+                resolved_voice = user_cast_map[skey]
+            elif skey in auto_cast_map:
+                resolved_voice = auto_cast_map[skey]
+
+        seg_speed = round(max(0.75, min(1.5, eff_settings.speed + parsed.speed_delta)), 2)
+        seg_pitch = int(max(-15, min(15, eff_settings.pitch + parsed.pitch_delta)))
+
+        sub_parts = _split_long_paragraph(parsed.display_body, max_chars=max_chars)
         is_last_para = p_idx == len(speakable_paras) - 1
         for s_idx, sub in enumerate(sub_parts):
-            if not _has_speakable_text(_prepare_tts_input(sub)):
+            sub_tts = normalize_novel_text_for_tts(sub, enabled=eff_settings.normalize_novel_text)
+            if not _has_speakable_text(sub_tts):
                 continue
             is_last_sub = s_idx == len(sub_parts) - 1
             pause = 0.0 if (not is_last_sub or is_last_para) else para_pause
@@ -253,6 +333,12 @@ def _build_segments(text: str, title: str = "", max_chars: int = 1800) -> list[_
                     paragraph_id=p_idx,
                     pause_after=pause,
                     is_title=False,
+                    display_prefix=parsed.display_prefix if s_idx == 0 else "",
+                    tts_text=sub_tts,
+                    speaker=parsed.speaker,
+                    voice_id=resolved_voice,
+                    speed=seg_speed,
+                    pitch=seg_pitch,
                 )
             )
     return segments
@@ -455,6 +541,146 @@ def interpolate_sentence_words(sentence_text: str, start: float, duration: float
     return result
 
 
+async def _stretch_tilde_words_in_mp3(
+    mp3_path: Path,
+    words: list[WordTiming],
+    total_duration: float,
+    enabled: bool = True,
+) -> tuple[list[WordTiming], float]:
+    """
+    Audibly draw out any word containing '~' (e.g. 'apo~logies') using pitch-preserved
+    FFmpeg WSOLA atempo ONLY on that word's exact time span, keeping all captions synced.
+    """
+    if not enabled or not words or total_duration <= 0.1 or not mp3_path.exists():
+        return words, total_duration
+
+    ffmpeg = find_ffmpeg()
+    if not ffmpeg:
+        return words, total_duration
+
+    # Collect non-silent words containing '~' with valid duration
+    stretched_targets: list[tuple[int, float, float, float]] = []
+    for idx, w in enumerate(words):
+        if w.silent_label or "~" not in w.text:
+            continue
+        s = max(0.0, min(w.start, total_duration - 0.05))
+        e = max(s, min(w.end, total_duration))
+        # Extend final stretched word cleanly to audio tail so trailing syllable stretches smoothly
+        is_last_spoken = all(nw.silent_label for nw in words[idx + 1 :])
+        if is_last_spoken and (total_duration - e) < 0.35:
+            e = total_duration
+        if (e - s) < 0.08:
+            continue
+        tildes = min(3, w.text.count("~"))
+        tempo = 0.68 if tildes == 1 else (0.60 if tildes == 2 else 0.54)
+        # Ensure no overlap with previous target
+        if stretched_targets and s < stretched_targets[-1][2]:
+            s = stretched_targets[-1][2]
+        if (e - s) >= 0.08:
+            stretched_targets.append((idx, s, e, tempo))
+
+    if not stretched_targets:
+        return words, total_duration
+
+    # Partition [0, total_duration] into contiguous intervals with per-interval tempo
+    intervals: list[tuple[float, float, float, bool]] = []  # (start, end, tempo, is_final)
+    cursor = 0.0
+    for _, s, e, tempo in stretched_targets:
+        if s > cursor + 0.015:
+            intervals.append((cursor, s, 1.0, False))
+        intervals.append((max(cursor, s), e, tempo, False))
+        cursor = max(cursor, e)
+    if cursor < total_duration - 0.02:
+        intervals.append((cursor, total_duration, 1.0, True))
+    elif intervals:
+        s0, e0, t0, _ = intervals[-1]
+        intervals[-1] = (s0, e0, t0, True)
+
+    filter_parts: list[str] = []
+    labels: list[str] = []
+    for k, (s, e, tempo, is_final) in enumerate(intervals):
+        trim_expr = f"atrim=start={s:.4f}" if is_final else f"atrim=start={s:.4f}:end={e:.4f}"
+        tempo_expr = f",atempo={tempo:.3f}" if tempo < 0.999 else ""
+        filter_parts.append(f"[0:a]{trim_expr},asetpts=PTS-STARTPTS{tempo_expr}[a{k}]")
+        labels.append(f"[a{k}]")
+
+    if len(labels) == 1:
+        filter_complex = filter_parts[0]
+        out_label = labels[0]
+    else:
+        filter_parts.append(f"{''.join(labels)}concat=n={len(labels)}:v=0:a=1[aout]")
+        filter_complex = ";".join(filter_parts)
+        out_label = "[aout]"
+
+    stretched_tmp = mp3_path.with_name(f"{mp3_path.stem}_stretched.mp3")
+    cmd = [
+        ffmpeg,
+        "-y",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-i",
+        str(mp3_path),
+        "-filter_complex",
+        filter_complex,
+        "-map",
+        out_label,
+        "-c:a",
+        "libmp3lame",
+        "-b:a",
+        "128k",
+        "-ar",
+        "24000",
+        "-ac",
+        "1",
+        str(stretched_tmp),
+    ]
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    proc = await asyncio.create_subprocess_exec(
+        *cmd,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+        creationflags=creationflags,
+    )
+    await proc.communicate()
+    if proc.returncode != 0 or not stretched_tmp.exists() or stretched_tmp.stat().st_size == 0:
+        stretched_tmp.unlink(missing_ok=True)
+        return words, total_duration
+
+    stretched_tmp.replace(mp3_path)
+    new_duration = probe_audio_duration(str(mp3_path)) or total_duration
+
+    # Shift word timings accurately to stay locked to the stretched audio
+    target_by_idx = {idx: (s, e, tempo) for idx, s, e, tempo in stretched_targets}
+    updated: list[WordTiming] = []
+    shift = 0.0
+    for idx, w in enumerate(words):
+        if idx in target_by_idx:
+            s, e, tempo = target_by_idx[idx]
+            added = (e - s) * (1.0 / tempo - 1.0)
+            updated.append(
+                WordTiming(
+                    text=w.text,
+                    start=w.start + shift,
+                    end=w.end + shift + added,
+                    paragraph_id=w.paragraph_id,
+                    silent_label=w.silent_label,
+                )
+            )
+            shift += added
+        else:
+            updated.append(
+                WordTiming(
+                    text=w.text,
+                    start=w.start + shift,
+                    end=w.end + shift,
+                    paragraph_id=w.paragraph_id,
+                    silent_label=w.silent_label,
+                )
+            )
+    return updated, new_duration
+
+
 async def _generate_silence_mp3(ffmpeg: str, duration: float, dest: Path) -> float:
     """Create a homogeneous 24kHz mono MP3 silence clip matching Edge TTS's native audio stream."""
     cmd = [
@@ -545,18 +771,49 @@ class EdgeTTSProvider(TTSProvider):
         return voices
 
     async def synthesize_preview(self, text: str, settings: VoiceSettings) -> bytes:
-        sample = extract_preview_sentence(text)
+        import tempfile
+        from backend.services.novel_parser import parse_novel_paragraph
+
+        raw_sample = extract_preview_sentence(text)
+        parsed = parse_novel_paragraph(raw_sample, settings)
+        sample = parsed.tts_text or DEFAULT_PREVIEW_LINE
+        eff_speed = max(0.75, min(1.5, settings.speed + parsed.speed_delta))
+        eff_pitch = max(-15, min(15, settings.pitch + parsed.pitch_delta))
         comm = edge_tts.Communicate(
             sample,
             voice=settings.voice,
-            rate=format_rate(settings.speed),
-            pitch=format_pitch(settings.pitch),
+            rate=format_rate(eff_speed),
+            pitch=format_pitch(eff_pitch),
+            boundary="WordBoundary",
         )
         audio_buf = bytearray()
+        word_events: list[WordTiming] = []
         async for chunk in comm.stream():
-            if chunk["type"] == "audio":
+            ctype = chunk.get("type")
+            if ctype == "audio":
                 audio_buf.extend(chunk["data"])
-        return bytes(audio_buf)
+            elif ctype == "WordBoundary":
+                st = chunk["offset"] / 10_000_000.0
+                dur = chunk["duration"] / 10_000_000.0
+                txt = str(chunk.get("text", "")).strip()
+                if txt:
+                    word_events.append(WordTiming(text=txt, start=st, end=st + max(dur, 0.04)))
+
+        raw_bytes = bytes(audio_buf)
+        if settings.normalize_novel_text and "~" in parsed.display_body and raw_bytes:
+            with tempfile.TemporaryDirectory(prefix="notcher_prev_") as td:
+                tmp_mp3 = Path(td) / "preview.mp3"
+                tmp_mp3.write_bytes(raw_bytes)
+                dur = probe_audio_duration(str(tmp_mp3)) or (word_events[-1].end if word_events else 0.0)
+                aligned = align_words_with_original_text(
+                    original_text=parsed.display_body,
+                    boundary_words=word_events,
+                    paragraph_id=0,
+                    total_duration=dur,
+                )
+                await _stretch_tilde_words_in_mp3(tmp_mp3, aligned, dur, enabled=True)
+                return tmp_mp3.read_bytes()
+        return raw_bytes
 
     async def _synthesize_single_chunk(
         self,
@@ -565,8 +822,10 @@ class EdgeTTSProvider(TTSProvider):
         out_mp3: Path,
         paragraph_id: int = 0,
         cancel_event: Optional[asyncio.Event] = None,
+        tts_text_override: Optional[str] = None,
+        display_prefix: str = "",
     ) -> tuple[list[WordTiming], float]:
-        tts_text = _prepare_tts_input(chunk_text)
+        tts_text = (tts_text_override or "").strip() or _prepare_tts_input(chunk_text)
         if not _has_speakable_text(tts_text):
             return [], 0.0
 
@@ -635,6 +894,13 @@ class EdgeTTSProvider(TTSProvider):
                     paragraph_id=paragraph_id,
                     total_duration=chunk_dur,
                 )
+                aligned, chunk_dur = await _stretch_tilde_words_in_mp3(
+                    out_mp3,
+                    aligned,
+                    chunk_dur,
+                    enabled=settings.normalize_novel_text,
+                )
+                aligned = prepend_silent_prefix(aligned, display_prefix, paragraph_id)
                 return aligned, chunk_dur
             except asyncio.CancelledError:
                 raise
@@ -830,22 +1096,177 @@ class HybridTTSProvider(TTSProvider):
     ) -> SynthesisResult:
         from backend.services.local_tts import is_local_voice, local_tts_provider
 
-        if is_local_voice(settings.voice):
-            return await local_tts_provider.synthesize_chapter(
-                text=text,
-                settings=settings,
-                work_dir=work_dir,
-                title=title,
-                on_progress=on_progress,
-                cancel_event=cancel_event,
-            )
-        return await self.online.synthesize_chapter(
-            text=text,
-            settings=settings,
-            work_dir=work_dir,
+        available_voices: list[VoiceInfo] = []
+        try:
+            available_voices = await self.list_voices()
+        except Exception:
+            available_voices = local_tts_provider.list_voices()
+
+        segments = _build_segments(
+            text,
             title=title,
-            on_progress=on_progress,
-            cancel_event=cancel_event,
+            max_chars=1800,
+            settings=settings,
+            available_voices=available_voices,
+        )
+        if not segments:
+            raise ValueError("Chapter text has no speakable words.")
+
+        ffmpeg = find_ffmpeg()
+        if not ffmpeg:
+            raise RuntimeError("FFmpeg not found.")
+
+        # Concurrency caps: 2 for Online Edge TTS (rate-limit safe), 1 for Local ONNX CPU inference
+        online_sem = asyncio.Semaphore(2)
+        local_lock = asyncio.Lock()
+        completed_count = 0
+        total_segments = len(segments)
+        results: list[Optional[tuple[Path, list[WordTiming], float]]] = [None] * total_segments
+
+        async def run_one(idx: int, seg: _TTSSegment) -> None:
+            nonlocal completed_count
+            seg_settings = settings.model_copy(
+                update={
+                    "voice": seg.voice_id or settings.voice,
+                    "speed": seg.speed,
+                    "pitch": seg.pitch,
+                }
+            )
+            out_mp3 = work_dir / f"seg_{idx:04d}.mp3"
+
+            if is_local_voice(seg_settings.voice):
+                async with local_lock:
+                    if cancel_event and cancel_event.is_set():
+                        raise asyncio.CancelledError("Render cancelled.")
+                    words, dur = await local_tts_provider.synthesize_segment_mp3(
+                        display_text=seg.text,
+                        tts_text=seg.tts_text,
+                        display_prefix=seg.display_prefix,
+                        settings=seg_settings,
+                        out_mp3=out_mp3,
+                        paragraph_id=seg.paragraph_id,
+                        is_title=seg.is_title,
+                        cancel_event=cancel_event,
+                    )
+            else:
+                async with online_sem:
+                    if cancel_event and cancel_event.is_set():
+                        raise asyncio.CancelledError("Render cancelled.")
+                    words, dur = await self.online._synthesize_single_chunk(
+                        chunk_text=seg.text,
+                        settings=seg_settings,
+                        out_mp3=out_mp3,
+                        paragraph_id=seg.paragraph_id,
+                        cancel_event=cancel_event,
+                        tts_text_override=seg.tts_text,
+                        display_prefix=seg.display_prefix,
+                    )
+
+            results[idx] = (out_mp3, words, dur)
+            completed_count += 1
+            if on_progress:
+                on_progress(completed_count, total_segments)
+
+        await asyncio.gather(*(run_one(i, seg) for i, seg in enumerate(segments)))
+
+        # Prepare reusable silence MP3 clips as needed
+        silence_cache: dict[float, tuple[Path, float]] = {}
+        needed_pauses = sorted({seg.pause_after for seg in segments if seg.pause_after > 0})
+        for pause_sec in needed_pauses:
+            s_path = work_dir / f"silence_{int(round(pause_sec * 1000))}ms.mp3"
+            actual_dur = await _generate_silence_mp3(ffmpeg, pause_sec, s_path)
+            silence_cache[pause_sec] = (s_path, actual_dur)
+
+        # Assemble exact timeline with zero drift
+        concat_files: list[Path] = []
+        all_words: list[WordTiming] = []
+        cumulative_offset = 0.0
+        title_duration = 0.0
+        title_pause = 0.0
+
+        for idx, seg in enumerate(segments):
+            entry = results[idx]
+            assert entry is not None
+            mp3_path, seg_words, seg_dur = entry
+            if seg_dur <= 0 or not mp3_path.exists() or mp3_path.stat().st_size == 0:
+                continue
+
+            concat_files.append(mp3_path)
+
+            if seg.is_title:
+                title_duration = round(seg_dur, 3)
+            else:
+                for w in seg_words:
+                    all_words.append(
+                        WordTiming(
+                            text=w.text,
+                            start=w.start + cumulative_offset,
+                            end=w.end + cumulative_offset,
+                            paragraph_id=seg.paragraph_id,
+                            silent_label=w.silent_label,
+                        )
+                    )
+
+            cumulative_offset += seg_dur
+
+            if seg.pause_after > 0:
+                s_path, s_dur = silence_cache[seg.pause_after]
+                concat_files.append(s_path)
+                if seg.is_title:
+                    title_pause = round(s_dur, 3)
+                cumulative_offset += s_dur
+
+        if not concat_files:
+            raise RuntimeError("No audio segments were produced by TTS.")
+
+        if len(concat_files) == 1:
+            final_audio = concat_files[0]
+            total_duration = probe_audio_duration(str(final_audio)) or cumulative_offset
+        else:
+            final_audio = work_dir / "narration.m4a"
+            concat_list = work_dir / "concat.txt"
+            concat_list.write_text(
+                "\n".join(f"file '{p.as_posix()}'" for p in concat_files),
+                encoding="utf-8",
+            )
+            cmd = [
+                ffmpeg,
+                "-y",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "concat",
+                "-safe",
+                "0",
+                "-i",
+                str(concat_list),
+                "-c:a",
+                "aac",
+                "-b:a",
+                "192k",
+                "-ar",
+                "48000",
+                str(final_audio),
+            ]
+            creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                creationflags=creationflags,
+            )
+            _, stderr = await proc.communicate()
+            if proc.returncode != 0:
+                raise RuntimeError(f"Failed to concatenate narration segments: {stderr.decode(errors='replace')}")
+            total_duration = probe_audio_duration(str(final_audio)) or cumulative_offset
+
+        return SynthesisResult(
+            audio_path=final_audio,
+            duration=round(total_duration, 3),
+            words=all_words,
+            title_duration=title_duration,
+            title_pause=title_pause,
         )
 
 

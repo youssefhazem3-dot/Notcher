@@ -14,6 +14,7 @@ from backend.services.local_tts import local_tts_provider
 from backend.services.native_dialogs import (
     open_file_default,
     open_in_explorer,
+    pick_background_media,
     pick_background_video,
     pick_save_mp4_path,
 )
@@ -30,6 +31,11 @@ class SaveDialogRequest(BaseModel):
 class OpenVideoDialogResponse(BaseModel):
     cancelled: bool = False
     video: Optional[VideoInfo] = None
+
+
+class OpenMediaDialogResponse(BaseModel):
+    cancelled: bool = False
+    items: list[VideoInfo] = []
 
 
 class PathActionRequest(BaseModel):
@@ -61,9 +67,35 @@ async def get_config() -> dict[str, Any]:
 
 @router.post("/config")
 async def update_config(payload: dict[str, Any]) -> dict[str, Any]:
-    allowed = {"voice_settings", "caption_settings", "output_quality", "aspect_ratio"}
+    allowed = {
+        "voice_settings",
+        "caption_settings",
+        "output_quality",
+        "aspect_ratio",
+        "media_fit_mode",
+        "media_transition",
+        "ai_settings",
+    }
     filtered = {k: v for k, v in payload.items() if k in allowed}
     return save_config(filtered)
+
+
+@router.post("/dialogs/open-media", response_model=OpenMediaDialogResponse)
+async def dialog_open_media() -> OpenMediaDialogResponse:
+    selected_paths = await pick_background_media()
+    if not selected_paths:
+        return OpenMediaDialogResponse(cancelled=True, items=[])
+    items: list[VideoInfo] = []
+    errors: list[str] = []
+    for p in selected_paths:
+        try:
+            info = await asyncio.to_thread(probe_video_info, p)
+            items.append(info)
+        except Exception as exc:
+            errors.append(f"{Path(p).name}: {exc}")
+    if not items and errors:
+        raise HTTPException(status_code=400, detail="; ".join(errors))
+    return OpenMediaDialogResponse(cancelled=False, items=items)
 
 
 @router.post("/dialogs/open-video", response_model=OpenVideoDialogResponse)

@@ -12,6 +12,7 @@ from typing import Optional
 from backend.models import RenderRequest, RenderStatus
 from backend.services.captions import write_ass_file
 from backend.services.ffmpeg_locator import FONTS_DIR, detect_best_encoder, find_ffmpeg
+from backend.services.media_timeline import build_timeline_video, resolve_timeline
 from backend.services.title_card import render_reddit_title_card
 from backend.services.tts import tts_provider
 from backend.services.video_probe import compute_target_dimensions, probe_video_info
@@ -105,14 +106,23 @@ class RenderManager:
         use_qsv: bool,
         title_card_path: Optional[Path] = None,
         title_duration: float = 0.0,
+        loop_bg: bool = True,
+        already_scaled: bool = False,
+        progress_start: float = 35.0,
+        progress_span: float = 63.0,
     ) -> tuple[bool, str]:
         ass_escaped = escape_ffmpeg_filter_path(ass_file)
         fonts_escaped = escape_ffmpeg_filter_path(FONTS_DIR)
-        base_vf = (
-            f"scale={target_w}:{target_h}:force_original_aspect_ratio=increase:flags=lanczos,"
-            f"crop={target_w}:{target_h},"
-            f"ass='{ass_escaped}':fontsdir='{fonts_escaped}'"
-        )
+        if already_scaled:
+            base_vf = f"ass='{ass_escaped}':fontsdir='{fonts_escaped}'"
+        else:
+            base_vf = (
+                f"scale={target_w}:{target_h}:force_original_aspect_ratio=increase:flags=lanczos,"
+                f"crop={target_w}:{target_h},"
+                f"ass='{ass_escaped}':fontsdir='{fonts_escaped}'"
+            )
+
+        bg_input_args = (["-stream_loop", "-1"] if loop_bg else []) + ["-i", str(bg_video)]
 
         if use_qsv:
             video_codec_args = [
@@ -153,10 +163,7 @@ class RenderManager:
                 "-hide_banner",
                 "-loglevel",
                 "error",
-                "-stream_loop",
-                "-1",
-                "-i",
-                str(bg_video),
+                *bg_input_args,
                 "-i",
                 str(narration_audio),
                 "-loop",
@@ -191,10 +198,7 @@ class RenderManager:
                 "-hide_banner",
                 "-loglevel",
                 "error",
-                "-stream_loop",
-                "-1",
-                "-i",
-                str(bg_video),
+                *bg_input_args,
                 "-i",
                 str(narration_audio),
                 "-map",
@@ -245,7 +249,7 @@ class RenderManager:
                     if raw_val.isdigit() and total_duration > 0:
                         rendered_sec = int(raw_val) / 1_000_000.0
                         ratio = min(1.0, max(0.0, rendered_sec / total_duration))
-                        pct = 35.0 + ratio * 63.0
+                        pct = progress_start + ratio * progress_span
                         self._emit(
                             job,
                             state="rendering",
@@ -272,12 +276,16 @@ class RenderManager:
             if not ffmpeg:
                 raise RuntimeError("FFmpeg could not be found in c:\\Notcher\\bin or PATH.")
 
-            bg_path = Path(req.video_path)
-            if not bg_path.exists():
-                raise FileNotFoundError(f"Background video not found: {req.video_path}")
-
-            self._emit(job, state="tts", stage_label="Inspecting video & starting Edge TTS...", progress=4.0)
-            video_info = await asyncio.to_thread(probe_video_info, str(bg_path))
+            self._emit(job, state="tts", stage_label="Inspecting media & starting narration...", progress=4.0)
+            # Validate media exists early before spending time on TTS
+            first_media_path = req.media_items[0].path if req.media_items else req.video_path
+            if not first_media_path:
+                raise ValueError("Attach at least one background video or image.")
+            if not Path(first_media_path).exists():
+                raise FileNotFoundError(f"Background media not found: {first_media_path}")
+            for item in req.media_items:
+                if not Path(item.path).exists():
+                    raise FileNotFoundError(f"Background media not found: {item.path}")
 
             def on_tts_progress(done_chunks: int, total_chunks: int) -> None:
                 pct = 5.0 + (done_chunks / max(total_chunks, 1)) * 25.0
@@ -304,9 +312,11 @@ class RenderManager:
                 job,
                 state="captions",
                 stage_label="Syncing timed captions...",
-                progress=33.0,
+                progress=32.0,
                 duration_seconds=synth.duration,
             )
+            timeline = await asyncio.to_thread(resolve_timeline, req, synth.duration)
+            video_info = timeline.primary_info
             target_w, target_h = compute_target_dimensions(video_info, req.output_quality, req.aspect_ratio)
             ass_path = work_dir / "captions.ass"
             await asyncio.to_thread(
@@ -332,18 +342,65 @@ class RenderManager:
                 )
 
             encoder = detect_best_encoder()
+
+            if timeline.use_direct_video_fast_path:
+                bg_source = timeline.segments[0].path
+                loop_bg = True
+                already_scaled = False
+                prog_start = 35.0
+                prog_span = 63.0
+            else:
+                self._emit(
+                    job,
+                    state="rendering",
+                    stage_label=f"Composing media timeline ({len(timeline.segments)} item{'s' if len(timeline.segments) != 1 else ''})...",
+                    progress=35.0,
+                )
+
+                def on_timeline_progress(ratio: float) -> None:
+                    self._emit(
+                        job,
+                        state="rendering",
+                        stage_label=f"Composing media timeline ({int(ratio * 100)}%)...",
+                        progress=round(35.0 + ratio * 18.0, 1),
+                    )
+
+                def set_proc(p: Optional[asyncio.subprocess.Process]) -> None:
+                    job.active_proc = p
+
+                ok_tl, tl_mp4, err_tl = await build_timeline_video(
+                    ffmpeg=ffmpeg,
+                    timeline=timeline,
+                    target_w=target_w,
+                    target_h=target_h,
+                    transition=req.media_transition,
+                    transition_duration=req.transition_duration,
+                    work_dir=work_dir,
+                    use_qsv=encoder.hardware,
+                    cancel_event=job.cancel_event,
+                    on_progress=on_timeline_progress,
+                    set_active_proc=set_proc,
+                )
+                if not ok_tl:
+                    raise RuntimeError(f"Media timeline composition failed: {err_tl or 'unknown error'}")
+                bg_source = tl_mp4
+                loop_bg = timeline.loop_cycle
+                already_scaled = True
+                prog_start = 54.0
+                prog_span = 44.0
+
             temp_mp4 = work_dir / "render_part.mp4"
             self._emit(
                 job,
                 state="rendering",
                 stage_label=f"Rendering {target_w}×{target_h} MP4 ({encoder.label})...",
-                progress=35.0,
+                progress=prog_start,
             )
 
             ok, err_msg = await self._run_ffmpeg_encode(
                 job=job,
                 ffmpeg=ffmpeg,
-                bg_video=bg_path,
+                bg_video=bg_source,
                 narration_audio=synth.audio_path,
                 ass_file=ass_path,
                 temp_mp4=temp_mp4,
@@ -353,6 +410,10 @@ class RenderManager:
                 use_qsv=encoder.hardware,
                 title_card_path=title_card_path,
                 title_duration=synth.title_duration,
+                loop_bg=loop_bg,
+                already_scaled=already_scaled,
+                progress_start=prog_start,
+                progress_span=prog_span,
             )
 
             # Seamless fallback to CPU libx264 if hardware encoder fails on unusual source format
@@ -361,12 +422,12 @@ class RenderManager:
                     job,
                     state="rendering",
                     stage_label="Retrying render with CPU x264...",
-                    progress=36.0,
+                    progress=prog_start + 1.0,
                 )
                 ok, err_msg = await self._run_ffmpeg_encode(
                     job=job,
                     ffmpeg=ffmpeg,
-                    bg_video=bg_path,
+                    bg_video=bg_source,
                     narration_audio=synth.audio_path,
                     ass_file=ass_path,
                     temp_mp4=temp_mp4,
@@ -376,6 +437,10 @@ class RenderManager:
                     use_qsv=False,
                     title_card_path=title_card_path,
                     title_duration=synth.title_duration,
+                    loop_bg=loop_bg,
+                    already_scaled=already_scaled,
+                    progress_start=prog_start,
+                    progress_span=prog_span,
                 )
 
             if not ok:
