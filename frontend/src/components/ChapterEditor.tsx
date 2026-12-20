@@ -1,6 +1,11 @@
 import { X } from "lucide-react";
 import { useMemo, useRef, useState } from "react";
 import { detectLanguage, type DetectedLanguage } from "../language";
+import {
+  estimateNarrationSeconds,
+  formatEstDuration,
+  splitParagraphs,
+} from "../utils/media";
 
 interface ChapterEditorProps {
   title: string;
@@ -9,17 +14,6 @@ interface ChapterEditorProps {
   detectedLang: DetectedLanguage;
   onChangeTitle: (value: string) => void;
   onChange: (value: string) => void;
-}
-
-function formatEstDuration(wordCount: number, pauseCount: number, speed: number): string {
-  if (wordCount <= 0) return "0s";
-  const wordsPerMin = 158 * Math.max(0.5, speed);
-  const speechSec = (wordCount / wordsPerMin) * 60;
-  const totalSec = Math.max(1, Math.round(speechSec + pauseCount * 0.65));
-  const mins = Math.floor(totalSec / 60);
-  const secs = totalSec % 60;
-  if (mins === 0) return `~${secs}s`;
-  return `~${mins}m ${secs.toString().padStart(2, "0")}s`;
 }
 
 export function ChapterEditor({
@@ -34,21 +28,12 @@ export function ChapterEditor({
   const [overScrollbar, setOverScrollbar] = useState(false);
 
   const titleLang = useMemo(() => detectLanguage(title), [title]);
-  const paragraphs = useMemo(
-    () =>
-      text
-        .replace(/\r\n/g, "\n")
-        .split(/\n[ \t]*\n+/)
-        .map((p) => p.trim())
-        .filter(Boolean),
-    [text]
-  );
+  const paragraphs = useMemo(() => splitParagraphs(text), [text]);
 
   const titleWords = title.trim() ? title.trim().split(/\s+/).length : 0;
   const bodyWords = text.trim() ? text.trim().split(/\s+/).length : 0;
   const totalWords = titleWords + bodyWords;
-  const pauseCount = Math.max(0, paragraphs.length - 1) + (title.trim() ? 1 : 0);
-  const est = formatEstDuration(totalWords, pauseCount, speed);
+  const est = formatEstDuration(estimateNarrationSeconds(title, text, speed));
 
   const handleMouseMove = (e: React.MouseEvent<HTMLTextAreaElement>) => {
     const el = e.currentTarget;

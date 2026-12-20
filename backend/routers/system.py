@@ -15,7 +15,6 @@ from backend.services.native_dialogs import (
     open_file_default,
     open_in_explorer,
     pick_background_media,
-    pick_background_video,
     pick_save_mp4_path,
 )
 from backend.services.video_probe import probe_video_info
@@ -26,11 +25,6 @@ router = APIRouter(tags=["system"])
 class SaveDialogRequest(BaseModel):
     title: str = ""
     chapter_text: str = ""
-
-
-class OpenVideoDialogResponse(BaseModel):
-    cancelled: bool = False
-    video: Optional[VideoInfo] = None
 
 
 class OpenMediaDialogResponse(BaseModel):
@@ -96,18 +90,6 @@ async def dialog_open_media() -> OpenMediaDialogResponse:
     if not items and errors:
         raise HTTPException(status_code=400, detail="; ".join(errors))
     return OpenMediaDialogResponse(cancelled=False, items=items)
-
-
-@router.post("/dialogs/open-video", response_model=OpenVideoDialogResponse)
-async def dialog_open_video() -> OpenVideoDialogResponse:
-    selected = await pick_background_video()
-    if not selected:
-        return OpenVideoDialogResponse(cancelled=True)
-    try:
-        info = await asyncio.to_thread(probe_video_info, selected)
-    except Exception as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
-    return OpenVideoDialogResponse(cancelled=False, video=info)
 
 
 @router.post("/dialogs/save-mp4", response_model=DialogPathResponse)

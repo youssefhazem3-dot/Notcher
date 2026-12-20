@@ -50,11 +50,6 @@ _last_disconnect_ts: float = time.monotonic()
 _startup_ts: float = time.monotonic()
 
 
-@app.post("/api/lifecycle/ping")
-async def lifecycle_ping() -> dict[str, bool]:
-    return {"ok": True}
-
-
 @app.websocket("/api/lifecycle/ws")
 async def lifecycle_ws(ws: WebSocket) -> None:
     global _active_ws_clients, _ever_connected, _last_disconnect_ts

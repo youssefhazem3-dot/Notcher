@@ -11,7 +11,14 @@ import type {
   OutputQuality,
   VoiceSettings,
 } from "../types";
-import { computeOutputSpec, computeTimelineSpans, formatTimecode } from "./BackgroundTab";
+import {
+  CAPTION_FONT_SCALE,
+  computeOutputSpec,
+  computeTimelineSpans,
+  fitModeLabel,
+  formatTimecode,
+  splitParagraphs,
+} from "../utils/media";
 
 interface PreviewStageProps {
   chapterTitle: string;
@@ -75,11 +82,7 @@ function buildPreviewSteps(
   skipSpeakerTags: boolean
 ): PreviewStep[] {
   const source = text.trim() || SAMPLE_TEXT;
-  const paragraphs = source
-    .replace(/\r\n/g, "\n")
-    .split(/\n[ \t]*\n+/)
-    .map((p) => p.replace(/\s*\n\s*/g, " ").trim())
-    .filter(Boolean);
+  const paragraphs = splitParagraphs(source).map((p) => p.replace(/\s*\n\s*/g, " "));
 
   const target = Math.max(1, wordsPerChunk);
   const steps: PreviewStep[] = [];
@@ -314,16 +317,7 @@ export function PreviewStage({
   const refDim = Math.min(frameW, frameH);
   const baseRatio = spec.orientation === "square" ? 0.052 : 0.056;
   const presetFactor = captions.preset === "reading_block" ? 0.8 : 1.0;
-  const fontScaleMap: Record<string, number> = {
-    "Montserrat ExtraBold": 1.0,
-    Poppins: 1.0,
-    "Bebas Neue": 1.22,
-    "Playfair Display": 1.04,
-    Cinzel: 0.96,
-    Inter: 0.98,
-    Cairo: 1.04,
-  };
-  const fontFactor = fontScaleMap[activeFont] ?? 1.0;
+  const fontFactor = CAPTION_FONT_SCALE[activeFont] ?? 1.0;
   const previewFontPx = Math.max(
     11,
     refDim * baseRatio * (captions.font_size / 100) * presetFactor * fontFactor
@@ -361,16 +355,10 @@ export function PreviewStage({
   // Summary counts for bottom media strip
   const mediaSummary = useMemo(() => {
     if (mediaItems.length === 0) return null;
+    const fitLabel = fitModeLabel(mediaFitMode);
     if (mediaItems.length === 1) {
-      const m = mediaItems[0];
-      const fitLabel =
-        mediaFitMode === "stretch"
-          ? "Auto-Fit"
-          : mediaFitMode === "hold_last"
-          ? "Hold Last"
-          : "Loop";
       return {
-        title: m.info.filename,
+        title: mediaItems[0].info.filename,
         subtitle: `${spec.w}×${spec.h} • ${spec.aspectLabel}${spec.cropped ? " (Crop)" : ""} • ${formatTimecode(totalDuration)} • ${fitLabel}`,
       };
     }
@@ -379,12 +367,6 @@ export function PreviewStage({
     const parts: string[] = [];
     if (imgs > 0) parts.push(`${imgs} ${imgs === 1 ? "image" : "images"}`);
     if (vids > 0) parts.push(`${vids} ${vids === 1 ? "video" : "videos"}`);
-    const fitLabel =
-      mediaFitMode === "stretch"
-        ? "Auto-Fit"
-        : mediaFitMode === "hold_last"
-        ? "Hold Last"
-        : "Loop";
     return {
       title: `${mediaItems.length} visuals (${parts.join(", ")})`,
       subtitle: `${spec.w}×${spec.h} • ${formatTimecode(totalDuration)} sequence • ${fitLabel} • ${mediaTransition === "crossfade" ? "Fade" : "Cut"}`,

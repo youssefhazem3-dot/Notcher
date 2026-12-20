@@ -19,20 +19,23 @@ import type {
   VoiceSource,
 } from "./types";
 
+async function readErrorDetail(res: Response, fallback: string): Promise<string> {
+  try {
+    const body = await res.json();
+    if (body?.detail) return String(body.detail);
+  } catch {
+    // ignore non-JSON error bodies
+  }
+  return fallback;
+}
+
 async function jsonFetch<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
     headers: { "Content-Type": "application/json", ...(init?.headers || {}) },
     ...init,
   });
   if (!res.ok) {
-    let msg = `Request failed (${res.status})`;
-    try {
-      const body = await res.json();
-      if (body?.detail) msg = String(body.detail);
-    } catch {
-      // ignore
-    }
-    throw new Error(msg);
+    throw new Error(await readErrorDetail(res, `Request failed (${res.status})`));
   }
   return res.json() as Promise<T>;
 }
@@ -87,25 +90,13 @@ export const api = {
       }),
     });
     if (!res.ok) {
-      let msg = "Voice preview failed";
-      try {
-        const b = await res.json();
-        if (b?.detail) msg = b.detail;
-      } catch {
-        // ignore
-      }
-      throw new Error(msg);
+      throw new Error(await readErrorDetail(res, "Voice preview failed"));
     }
     return res.blob();
   },
 
   openMediaDialog: () =>
     jsonFetch<{ cancelled: boolean; items: VideoInfo[] }>("/api/dialogs/open-media", {
-      method: "POST",
-    }),
-
-  openVideoDialog: () =>
-    jsonFetch<{ cancelled: boolean; video?: VideoInfo }>("/api/dialogs/open-video", {
       method: "POST",
     }),
 
@@ -120,14 +111,7 @@ export const api = {
     form.append("file", file);
     const res = await fetch("/api/media/upload", { method: "POST", body: form });
     if (!res.ok) {
-      let msg = "Could not load dropped video";
-      try {
-        const b = await res.json();
-        if (b?.detail) msg = b.detail;
-      } catch {
-        // ignore
-      }
-      throw new Error(msg);
+      throw new Error(await readErrorDetail(res, "Could not load dropped media"));
     }
     return res.json() as Promise<VideoInfo>;
   },
@@ -171,10 +155,6 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ path }),
     }),
-
-  pingLifecycle: () => {
-    fetch("/api/lifecycle/ping", { method: "POST" }).catch(() => {});
-  },
 
   discoverAIModels: (payload: {
     role: "text" | "image";

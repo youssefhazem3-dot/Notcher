@@ -8,8 +8,8 @@ from typing import Any
 
 from PIL import Image, ImageOps
 
-from backend.models import AspectPreset, Orientation, OutputQuality, VideoInfo
-from backend.services.ffmpeg_locator import find_ffprobe
+from backend.models import AspectPreset, MediaKind, Orientation, OutputQuality, VideoInfo
+from backend.services.ffmpeg_locator import SUBPROCESS_NO_WINDOW, find_ffprobe
 
 IMAGE_EXTENSIONS: frozenset[str] = frozenset({
     ".png",
@@ -164,6 +164,45 @@ def compute_target_dimensions(
     return out_w, out_h
 
 
+def _build_media_info(
+    path: Path,
+    media_type: MediaKind,
+    width: int,
+    height: int,
+    duration: float,
+    fps: float,
+) -> VideoInfo:
+    orientation = classify_orientation(width, height)
+    return VideoInfo(
+        path=str(path.resolve()),
+        filename=path.name,
+        media_type=media_type,
+        width=width,
+        height=height,
+        aspect_ratio=round(width / height, 4),
+        aspect_label=format_aspect_label(width, height),
+        orientation=orientation,
+        duration=round(duration, 3),
+        fps=round(fps, 2),
+        suggested_words_per_chunk=suggested_words_for_orientation(orientation),
+        suggested_font_size=100,
+    )
+
+
+def _run_ffprobe_json(target: str | Path, show_streams: bool = False) -> dict[str, Any]:
+    ffprobe = find_ffprobe()
+    if not ffprobe:
+        raise RuntimeError("ffprobe is not installed or could not be found in c:\\Notcher\\bin.")
+    cmd = [ffprobe, "-v", "quiet", "-print_format", "json"]
+    if show_streams:
+        cmd.append("-show_streams")
+    cmd.extend(["-show_format", str(target)])
+    res = subprocess.run(cmd, capture_output=True, text=True, timeout=15, creationflags=SUBPROCESS_NO_WINDOW)
+    if res.returncode != 0:
+        raise RuntimeError(f"ffprobe failed to inspect media: {res.stderr.strip()}")
+    return json.loads(res.stdout)
+
+
 def probe_image_info(image_path: str) -> VideoInfo:
     path = Path(image_path)
     if not path.exists():
@@ -177,23 +216,7 @@ def probe_image_info(image_path: str) -> VideoInfo:
         raise ValueError("Could not determine image resolution.")
 
     width, height = compute_effective_dimensions(raw_w, raw_h, 0)
-    orientation = classify_orientation(width, height)
-    aspect_label = format_aspect_label(width, height)
-
-    return VideoInfo(
-        path=str(path.resolve()),
-        filename=path.name,
-        media_type="image",
-        width=width,
-        height=height,
-        aspect_ratio=round(width / height, 4),
-        aspect_label=aspect_label,
-        orientation=orientation,
-        duration=DEFAULT_IMAGE_DURATION_SEC,
-        fps=30.0,
-        suggested_words_per_chunk=suggested_words_for_orientation(orientation),
-        suggested_font_size=100,
-    )
+    return _build_media_info(path, "image", width, height, DEFAULT_IMAGE_DURATION_SEC, 30.0)
 
 
 def probe_video_info(video_path: str) -> VideoInfo:
@@ -204,26 +227,7 @@ def probe_video_info(video_path: str) -> VideoInfo:
     if is_image_path(path):
         return probe_image_info(str(path))
 
-    ffprobe = find_ffprobe()
-    if not ffprobe:
-        raise RuntimeError("ffprobe is not installed or could not be found in c:\\Notcher\\bin.")
-
-    cmd = [
-        ffprobe,
-        "-v",
-        "quiet",
-        "-print_format",
-        "json",
-        "-show_streams",
-        "-show_format",
-        str(path),
-    ]
-    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-    res = subprocess.run(cmd, capture_output=True, text=True, timeout=15, creationflags=creationflags)
-    if res.returncode != 0:
-        raise RuntimeError(f"ffprobe failed to inspect video: {res.stderr.strip()}")
-
-    data = json.loads(res.stdout)
+    data = _run_ffprobe_json(path, show_streams=True)
     streams = data.get("streams") or []
     video_stream = next((s for s in streams if s.get("codec_type") == "video"), None)
     if not video_stream:
@@ -248,43 +252,14 @@ def probe_video_info(video_path: str) -> VideoInfo:
     if fps <= 0 or fps > 240:
         fps = 30.0
 
-    orientation = classify_orientation(width, height)
-    aspect_label = format_aspect_label(width, height)
-
-    return VideoInfo(
-        path=str(path.resolve()),
-        filename=path.name,
-        width=width,
-        height=height,
-        aspect_ratio=round(width / height, 4),
-        aspect_label=aspect_label,
-        orientation=orientation,
-        duration=round(duration, 3),
-        fps=round(fps, 2),
-        suggested_words_per_chunk=suggested_words_for_orientation(orientation),
-        suggested_font_size=100,
-    )
+    return _build_media_info(path, "video", width, height, duration, fps)
 
 
 def probe_audio_duration(audio_path: str) -> float:
-    ffprobe = find_ffprobe()
-    if not ffprobe:
-        raise RuntimeError("ffprobe is not installed.")
-    cmd = [
-        ffprobe,
-        "-v",
-        "quiet",
-        "-print_format",
-        "json",
-        "-show_format",
-        str(audio_path),
-    ]
-    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-    res = subprocess.run(cmd, capture_output=True, text=True, timeout=15, creationflags=creationflags)
-    if res.returncode != 0:
-        return 0.0
-    data = json.loads(res.stdout)
     try:
+        data = _run_ffprobe_json(audio_path, show_streams=False)
         return max(0.0, float((data.get("format") or {}).get("duration") or 0.0))
-    except (ValueError, TypeError):
+    except RuntimeError:
+        return 0.0
+    except (ValueError, TypeError, json.JSONDecodeError):
         return 0.0

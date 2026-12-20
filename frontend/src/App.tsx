@@ -9,6 +9,7 @@ import { PreviewStage } from "./components/PreviewStage";
 import { TopBar } from "./components/TopBar";
 import { VoiceTab } from "./components/VoiceTab";
 import { detectLanguage } from "./language";
+import { estimateNarrationSeconds, scenesToTimelineItems } from "./utils/media";
 import type {
   AISettings,
   AspectPreset,
@@ -103,13 +104,10 @@ export default function App() {
     [chapterText, chapterTitle]
   );
 
-  const estimatedAudioSec = useMemo(() => {
-    const combined = `${chapterTitle.trim()} ${chapterText.trim()}`.trim();
-    if (!combined) return 0;
-    const words = combined.split(/\s+/).filter(Boolean).length;
-    const wpm = 155 * Math.max(0.75, voiceSettings.speed);
-    return Math.max(1, Math.round((words / wpm) * 60));
-  }, [chapterTitle, chapterText, voiceSettings.speed]);
+  const estimatedAudioSec = useMemo(
+    () => estimateNarrationSeconds(chapterTitle, chapterText, voiceSettings.speed),
+    [chapterTitle, chapterText, voiceSettings.speed]
+  );
 
   const [mediaItems, setMediaItems] = useState<MediaTimelineItem[]>([]);
   const [selectedMediaId, setSelectedMediaId] = useState<string | null>(null);
@@ -123,6 +121,13 @@ export default function App() {
   const eventSourceRef = useRef<EventSource | null>(null);
   const [toastError, setToastError] = useState<string | null>(null);
   const configLoadedRef = useRef(false);
+
+  useEffect(() => {
+    return () => {
+      eventSourceRef.current?.close();
+      eventSourceRef.current = null;
+    };
+  }, []);
 
   // Persistent WebSocket lifecycle connection (immune to background tab timer throttling)
   useEffect(() => {
@@ -407,25 +412,18 @@ export default function App() {
 
   const syncGeneratedScenesToTimeline = useCallback(
     (list: ScenePlanItem[]) => {
-      const ready = list.filter((s) => s.image_info);
-      if (ready.length === 0) return;
-      const timelineItems: MediaTimelineItem[] = ready.map((s) => ({
-        id: `ai-${s.id}`,
-        info: { ...s.image_info!, filename: `Scene ${s.index} — ${s.summary}` },
-        duration: Math.max(1.5, s.duration),
-        trim_start: 0,
-        trim_end: null,
-        ken_burns: true,
-      }));
-      handleApplyAIScenesToTimeline(timelineItems, "replace");
+      const timelineItems = scenesToTimelineItems(list);
+      if (timelineItems.length > 0) {
+        handleApplyAIScenesToTimeline(timelineItems, "replace");
+      }
     },
     [handleApplyAIScenesToTimeline]
   );
 
-  const handlePlanAIScenes = useCallback(async () => {
+  const handlePlanAIScenes = useCallback(async (): Promise<ScenePlanItem[] | null> => {
     if (!chapterText.trim()) {
       setToastError("Paste chapter text first to plan scenes.");
-      return;
+      return null;
     }
     setToastError(null);
     setAiPlanning(true);
@@ -440,39 +438,49 @@ export default function App() {
       setAiScenes(res.scenes);
       aiScenesRef.current = res.scenes;
       setAiUsedBrain(res.used_brain);
+      return res.scenes;
     } catch (err) {
       setToastError(err instanceof Error ? err.message : "Scene planning failed");
+      return null;
     } finally {
       setAiPlanning(false);
     }
   }, [aiSettings, aspectRatio, chapterText, chapterTitle, estimatedAudioSec]);
+
+  const generateAndApplyScene = useCallback(
+    async (scene: ScenePlanItem): Promise<ScenePlanItem[]> => {
+      const res = await api.generateSceneImage({
+        scene_id: scene.id,
+        prompt: scene.prompt,
+        aspect_ratio: aspectRatio === "auto" ? "16:9" : aspectRatio,
+        ai: aiSettings,
+      });
+      const updated = aiScenesRef.current.map((s) =>
+        s.id === scene.id
+          ? { ...s, image_path: res.image_info.path, image_info: res.image_info }
+          : s
+      );
+      setAiScenes(updated);
+      aiScenesRef.current = updated;
+      syncGeneratedScenesToTimeline(updated);
+      return updated;
+    },
+    [aiSettings, aspectRatio, syncGeneratedScenesToTimeline]
+  );
 
   const handleGenerateSingleScene = useCallback(
     async (scene: ScenePlanItem) => {
       setToastError(null);
       setAiBusySceneId(scene.id);
       try {
-        const res = await api.generateSceneImage({
-          scene_id: scene.id,
-          prompt: scene.prompt,
-          aspect_ratio: aspectRatio === "auto" ? "16:9" : aspectRatio,
-          ai: aiSettings,
-        });
-        const updated = aiScenesRef.current.map((s) =>
-          s.id === scene.id
-            ? { ...s, image_path: res.image_info.path, image_info: res.image_info }
-            : s
-        );
-        setAiScenes(updated);
-        aiScenesRef.current = updated;
-        syncGeneratedScenesToTimeline(updated);
+        await generateAndApplyScene(scene);
       } catch (err) {
         setToastError(err instanceof Error ? err.message : "Image generation failed");
       } finally {
         setAiBusySceneId(null);
       }
     },
-    [aiSettings, aspectRatio, syncGeneratedScenesToTimeline]
+    [generateAndApplyScene]
   );
 
   const handleGenerateAllScenes = useCallback(async () => {
@@ -481,30 +489,9 @@ export default function App() {
 
     let working = [...aiScenesRef.current];
     if (working.length === 0) {
-      if (!chapterText.trim()) {
-        setToastError("Paste chapter text first.");
-        return;
-      }
-      setAiPlanning(true);
-      try {
-        const planned = await api.planScenes({
-          title: chapterTitle,
-          text: chapterText,
-          estimated_duration_sec: Math.max(8, estimatedAudioSec || 25),
-          aspect_ratio: aspectRatio === "auto" ? "16:9" : aspectRatio,
-          ai: aiSettings,
-        });
-        working = planned.scenes;
-        setAiScenes(working);
-        aiScenesRef.current = working;
-        setAiUsedBrain(planned.used_brain);
-      } catch (err) {
-        setToastError(err instanceof Error ? err.message : "Scene planning failed");
-        setAiPlanning(false);
-        return;
-      } finally {
-        setAiPlanning(false);
-      }
+      const planned = await handlePlanAIScenes();
+      if (!planned || planned.length === 0) return;
+      working = planned;
     }
 
     // Resume from missing scenes if partially done; only regenerate all if every scene already has an image
@@ -523,29 +510,13 @@ export default function App() {
     for (let i = 0; i < working.length; i++) {
       if (aiCancelRef.current) break;
       const latest = aiScenesRef.current.find((x) => x.id === working[i].id);
-      if (!latest) continue;
-      // Skip scenes that are already generated so we ALWAYS continue cleanly where we left off!
-      if (latest.image_info) continue;
+      if (!latest || latest.image_info) continue;
 
       setAiBusySceneId(latest.id);
       try {
-        const res = await api.generateSceneImage({
-          scene_id: latest.id,
-          prompt: latest.prompt,
-          aspect_ratio: aspectRatio === "auto" ? "16:9" : aspectRatio,
-          ai: aiSettings,
-        });
-        const nextList = aiScenesRef.current.map((item) =>
-          item.id === latest.id
-            ? { ...item, image_path: res.image_info.path, image_info: res.image_info }
-            : item
-        );
-        setAiScenes(nextList);
-        aiScenesRef.current = nextList;
+        const nextList = await generateAndApplyScene(latest);
         doneCount = nextList.filter((s) => Boolean(s.image_info)).length;
         setAiGenProgress({ done: doneCount, total: nextList.length });
-        // Update timeline live as each scene completes!
-        syncGeneratedScenesToTimeline(nextList);
       } catch (err) {
         setToastError(err instanceof Error ? err.message : `Failed on scene ${latest.index}`);
         break;
@@ -555,15 +526,7 @@ export default function App() {
     setAiBusySceneId(null);
     setAiGenerating(false);
     setAiGenProgress(null);
-  }, [
-    aiGenerating,
-    aiSettings,
-    aspectRatio,
-    chapterText,
-    chapterTitle,
-    estimatedAudioSec,
-    syncGeneratedScenesToTimeline,
-  ]);
+  }, [aiGenerating, generateAndApplyScene, handlePlanAIScenes]);
 
   const handleStopAIGeneration = useCallback(() => {
     aiCancelRef.current = true;

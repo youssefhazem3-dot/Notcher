@@ -210,32 +210,26 @@ def render_reddit_title_card(
 
     if is_rtl:
         name_x = av_x - name_gap - name_w
-        draw.text((name_x, name_y), author_handle, font=header_font, fill=(17, 24, 39, 255))
         bx = name_x - int(name_gap * 0.65) - badge_d
-        by = name_y + int(name_h * 0.08)
-        draw.ellipse([bx, by, bx + badge_d, by + badge_d], fill=(29, 155, 240, 255))
-        draw.line(
-            [(bx + badge_d * 0.26, by + badge_d * 0.52), (bx + badge_d * 0.44, by + badge_d * 0.70), (bx + badge_d * 0.76, by + badge_d * 0.34)],
-            fill=(255, 255, 255, 255),
-            width=max(2, int(badge_d * 0.14)),
-        )
-        for idx, col in enumerate(award_colors):
-            ax = av_x - name_gap - (idx + 1) * int(award_r * 2.45)
-            draw.ellipse([ax, awards_y, ax + award_r * 2, awards_y + award_r * 2], fill=col)
     else:
         name_x = av_x + avatar_d + name_gap
-        draw.text((name_x, name_y), author_handle, font=header_font, fill=(17, 24, 39, 255))
         bx = name_x + name_w + int(name_gap * 0.55)
-        by = name_y + int(name_h * 0.08)
-        draw.ellipse([bx, by, bx + badge_d, by + badge_d], fill=(29, 155, 240, 255))
-        draw.line(
-            [(bx + badge_d * 0.26, by + badge_d * 0.52), (bx + badge_d * 0.44, by + badge_d * 0.70), (bx + badge_d * 0.76, by + badge_d * 0.34)],
-            fill=(255, 255, 255, 255),
-            width=max(2, int(badge_d * 0.14)),
-        )
-        for idx, col in enumerate(award_colors):
-            ax = name_x + idx * int(award_r * 2.45)
-            draw.ellipse([ax, awards_y, ax + award_r * 2, awards_y + award_r * 2], fill=col)
+
+    draw.text((name_x, name_y), author_handle, font=header_font, fill=(17, 24, 39, 255))
+    by = name_y + int(name_h * 0.08)
+    draw.ellipse([bx, by, bx + badge_d, by + badge_d], fill=(29, 155, 240, 255))
+    draw.line(
+        [
+            (bx + badge_d * 0.26, by + badge_d * 0.52),
+            (bx + badge_d * 0.44, by + badge_d * 0.70),
+            (bx + badge_d * 0.76, by + badge_d * 0.34),
+        ],
+        fill=(255, 255, 255, 255),
+        width=max(2, int(badge_d * 0.14)),
+    )
+    for idx, col in enumerate(award_colors):
+        ax = (av_x - name_gap - (idx + 1) * int(award_r * 2.45)) if is_rtl else (name_x + idx * int(award_r * 2.45))
+        draw.ellipse([ax, awards_y, ax + award_r * 2, awards_y + award_r * 2], fill=col)
 
     # 4) Main bold title text
     text_y = header_y + avatar_d + header_gap

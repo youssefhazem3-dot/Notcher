@@ -169,6 +169,32 @@ _TEASING_WORDS_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Precompiled pronoun & dialogue detectors used in guess_character_gender
+_COLON_DIALOGUE_RE = re.compile(r"^\s*[:：]\s*[\[\"“「]")
+_FEM_PRONOUN_RE = re.compile(r"\b(she|her|hers|herself|girl|woman|maiden)\b")
+_MALE_PRONOUN_RE = re.compile(r"\b(he|him|his|himself|boy|man|guy)\b")
+
+
+def normalize_chapter_text(text: str) -> str:
+    """Preserve exact novel punctuation/quotes/dashes; only normalize line endings and stray spaces."""
+    cleaned = (text or "").replace("\r\n", "\n").replace("\r", "\n")
+    cleaned = re.sub(r"[ \t]+", " ", cleaned)
+    cleaned = re.sub(r"\n[ \t]*\n+", "\n\n", cleaned)
+    return cleaned.strip()
+
+
+def split_into_paragraphs(text: str) -> list[str]:
+    """Split novel text on blank-line paragraph gaps (joining soft wraps inside each paragraph)."""
+    normalized = normalize_chapter_text(text)
+    if not normalized:
+        return []
+    paragraphs: list[str] = []
+    for p in re.split(r"\n[ \t]*\n+", normalized):
+        joined = re.sub(r"\s*\n\s*", " ", p).strip()
+        if joined:
+            paragraphs.append(joined)
+    return paragraphs
+
 
 def parse_speaker_prefix(paragraph: str) -> tuple[Optional[str], str, str]:
     """
@@ -390,10 +416,10 @@ def guess_character_gender(name: str, full_chapter_text: str) -> GenderGuess:
     for m in re.finditer(rf"\b{esc}\b", full_chapter_text, re.IGNORECASE):
         window = full_chapter_text[max(0, m.start() - 60) : min(len(full_chapter_text), m.end() + 140)].lower()
         # Ignore speaker-tag colon matches right at line start when scoring narration pronouns
-        if re.match(r"^\s*[:：]\s*[\[\"“「]", full_chapter_text[m.end() : m.end() + 6]):
+        if _COLON_DIALOGUE_RE.match(full_chapter_text[m.end() : m.end() + 6]):
             continue
-        fem_score += len(re.findall(r"\b(she|her|hers|herself|girl|woman|maiden)\b", window))
-        male_score += len(re.findall(r"\b(he|him|his|himself|boy|man|guy)\b", window))
+        fem_score += len(_FEM_PRONOUN_RE.findall(window))
+        male_score += len(_MALE_PRONOUN_RE.findall(window))
 
     if fem_score >= male_score + 2:
         return "female"
@@ -461,11 +487,11 @@ def analyze_chapter_characters(
     available_voices: list[VoiceInfo],
 ) -> tuple[list[DetectedCharacter], int, int]:
     """Scan chapter text for dialogue speakers, infer genders, and propose distinct cast voices."""
-    normalized = text.replace("\r\n", "\n").replace("\r", "\n").strip()
+    normalized = normalize_chapter_text(text)
     if not normalized:
         return [], 0, 0
 
-    raw_paras = [re.sub(r"\s*\n\s*", " ", p).strip() for p in re.split(r"\n[ \t]*\n+", normalized) if p.strip()]
+    raw_paras = split_into_paragraphs(normalized)
     speaker_counts: dict[str, int] = {}
     speaker_samples: dict[str, str] = {}
     speaker_order: list[str] = []

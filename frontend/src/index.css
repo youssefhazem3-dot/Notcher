@@ -66,11 +66,6 @@
 
 :root {
   color-scheme: dark;
-  --bg-canvas: #0e0e10;
-  --bg-card: #18181b;
-  --bg-elevated: #202024;
-  --border-subtle: #27272a;
-  --accent-amber: #f59e0b;
 }
 
 * {
@@ -140,9 +135,4 @@ input[type="range"].notcher-slider::-webkit-slider-thumb {
 input[type="range"].notcher-slider::-webkit-slider-thumb:hover {
   transform: scale(1.12);
   background: #fef3c7;
-}
-
-.caption-preview-font {
-  font-family: "Montserrat ExtraBold", "Montserrat", "Segoe UI", sans-serif;
-  font-weight: 800;
 }

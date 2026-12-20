@@ -93,9 +93,9 @@ def group_words_into_batches(
     )
     clause_endings = (",", ";", ":", "—", "–", "،", "؛", "、")
 
-    for idx, w in enumerate(words):
-        # Never mix two different paragraphs in the same caption batch
-        if buf and w.paragraph_id != buf[-1].paragraph_id:
+    def flush_batch() -> None:
+        nonlocal buf
+        if buf:
             batches.append(
                 CaptionBatch(
                     words=buf,
@@ -106,12 +106,17 @@ def group_words_into_batches(
             )
             buf = []
 
+    for idx, w in enumerate(words):
+        # Never mix two different paragraphs in the same caption batch
+        if buf and w.paragraph_id != buf[-1].paragraph_id:
+            flush_batch()
+
         buf.append(w)
-        if getattr(w, "silent_label", False):
+        if w.silent_label:
             # Never split a batch immediately after a silent speaker prefix (e.g. "Meili:")
             continue
 
-        spoken_count = sum(1 for item in buf if not getattr(item, "silent_label", False))
+        spoken_count = sum(1 for item in buf if not item.silent_label)
         text = w.text.strip()
         is_sentence_end = text.endswith(sentence_endings)
         is_clause_pause = text.endswith(clause_endings)
@@ -140,25 +145,9 @@ def group_words_into_batches(
                 should_break = True
 
         if should_break:
-            batches.append(
-                CaptionBatch(
-                    words=buf,
-                    start=buf[0].start,
-                    end=buf[-1].end,
-                    paragraph_id=buf[0].paragraph_id,
-                )
-            )
-            buf = []
+            flush_batch()
 
-    if buf:
-        batches.append(
-            CaptionBatch(
-                words=buf,
-                start=buf[0].start,
-                end=buf[-1].end,
-                paragraph_id=buf[0].paragraph_id,
-            )
-        )
+    flush_batch()
 
     # Smooth ONLY tiny flicker gaps (<0.16s) inside the SAME paragraph.
     # Never bridge paragraph pauses or narrator breaths so the screen clears cleanly while paused!
@@ -309,7 +298,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             events.append(f"Dialogue: 0,{start_ts},{end_ts},Default,,0,0,0,,{{{pos_tag}\\fad(60,60)}}{body}")
         else:
             use_pop = settings.preset == "karaoke" and not settings.backdrop and not lang.rtl
-            spoken_indices = [i for i, w in enumerate(batch.words) if not getattr(w, "silent_label", False)]
+            spoken_indices = [i for i, w in enumerate(batch.words) if not w.silent_label]
             if not spoken_indices:
                 spoken_indices = list(range(len(batch.words)))
 

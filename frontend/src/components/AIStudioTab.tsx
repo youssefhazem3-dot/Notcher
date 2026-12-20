@@ -12,7 +12,7 @@ import {
   Trash2,
   Wand2,
 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { api } from "../api";
 import type {
   AISettings,
@@ -23,6 +23,7 @@ import type {
   TextProviderKind,
   VisualStylePreset,
 } from "../types";
+import { scenesToTimelineItems } from "../utils/media";
 
 interface AIStudioTabProps {
   chapterText: string;
@@ -82,6 +83,90 @@ const BEAT_BADGE_STYLE: Record<string, string> = {
   establishing: "bg-amber-500/20 text-amber-300 border-amber-500/30",
 };
 
+const AUTO_DISCOVER_TEXT = new Set<string>(["builtin", "gemini"]);
+const AUTO_DISCOVER_IMAGE = new Set<string>([
+  "auto_free",
+  "pollinations",
+  "cloudflare",
+  "huggingface",
+  "gemini_image",
+  "openai_image",
+]);
+const CURATED_FALLBACK_PROVIDERS = new Set<string>(["gemini", "gemini_image", "openai_image"]);
+
+function useRoleModels(params: {
+  role: "text" | "image";
+  enabled: boolean;
+  provider: string;
+  baseUrl: string;
+  apiKey: string;
+  currentModel: string;
+  onSelectFallbackModel: (modelId: string) => void;
+  onError: (msg: string) => void;
+}) {
+  const { role, enabled, provider, baseUrl, apiKey, currentModel, onSelectFallbackModel, onError } =
+    params;
+  const [models, setModels] = useState<DiscoveredModel[]>([]);
+  const [note, setNote] = useState("");
+  const [detecting, setDetecting] = useState(false);
+
+  useEffect(() => {
+    if (!enabled) return;
+    const allowed = role === "text" ? AUTO_DISCOVER_TEXT : AUTO_DISCOVER_IMAGE;
+    if (!allowed.has(provider)) return;
+
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      api
+        .discoverAIModels({ role, provider, base_url: baseUrl, api_key: apiKey })
+        .then((res) => {
+          if (cancelled) return;
+          setModels(res.models);
+          setNote(res.note);
+        })
+        .catch(() => {
+          if (!cancelled && CURATED_FALLBACK_PROVIDERS.has(provider) && apiKey) {
+            api
+              .discoverAIModels({ role, provider, api_key: "" })
+              .then((fallback) => {
+                if (!cancelled) setModels(fallback.models);
+              })
+              .catch(() => {});
+          }
+        });
+    }, apiKey ? 400 : 0);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [role, enabled, provider, baseUrl, apiKey]);
+
+  const detect = useCallback(async () => {
+    setDetecting(true);
+    setNote("");
+    try {
+      const res = await api.discoverAIModels({
+        role,
+        provider,
+        base_url: baseUrl,
+        api_key: apiKey,
+      });
+      setModels(res.models);
+      setNote(res.note);
+      if (res.models.length > 0 && !res.models.some((m) => m.id === currentModel)) {
+        onSelectFallbackModel(res.models[0].id);
+      }
+    } catch (err) {
+      onError(err instanceof Error ? err.message : `Could not detect ${role} models`);
+    } finally {
+      setDetecting(false);
+    }
+  }, [role, provider, baseUrl, apiKey, currentModel, onSelectFallbackModel, onError]);
+
+  return { models, note, detecting, detect };
+}
+
 export function AIStudioTab({
   chapterText,
   aiSettings,
@@ -104,152 +189,57 @@ export function AIStudioTab({
   const [expandedSceneId, setExpandedSceneId] = useState<string | null>(null);
   const [appliedToast, setAppliedToast] = useState(false);
 
-  // Model discovery state (strictly separated by role)
-  const [textModels, setTextModels] = useState<DiscoveredModel[]>([]);
-  const [textNote, setTextNote] = useState("");
-  const [detectingText, setDetectingText] = useState(false);
+  const aiEnabled = aiSettings.enabled ?? true;
+  const updateAI = useCallback(
+    (patch: Partial<AISettings>) => onChangeAI({ ...aiSettings, ...patch }),
+    [aiSettings, onChangeAI]
+  );
 
-  const [imageModels, setImageModels] = useState<DiscoveredModel[]>([]);
-  const [imageNote, setImageNote] = useState("");
-  const [detectingImage, setDetectingImage] = useState(false);
+  const selectTextModel = useCallback(
+    (modelId: string) => updateAI({ text_model: modelId }),
+    [updateAI]
+  );
+  const selectImageModel = useCallback(
+    (modelId: string) => updateAI({ image_model: modelId }),
+    [updateAI]
+  );
 
-  const updateAI = (patch: Partial<AISettings>) => onChangeAI({ ...aiSettings, ...patch });
+  // Strictly separated role-locked model discovery
+  const {
+    models: textModels,
+    note: textNote,
+    detecting: detectingText,
+    detect: detectTextModels,
+  } = useRoleModels({
+    role: "text",
+    enabled: aiEnabled,
+    provider: aiSettings.text_provider,
+    baseUrl: aiSettings.text_base_url,
+    apiKey: aiSettings.text_api_key,
+    currentModel: aiSettings.text_model,
+    onSelectFallbackModel: selectTextModel,
+    onError,
+  });
 
-  // Auto-load compatible text models whenever provider or saved API key is ready (debounced while typing)
-  useEffect(() => {
-    if (!(aiSettings.enabled ?? true)) return;
-    if (aiSettings.text_provider !== "builtin" && aiSettings.text_provider !== "gemini") return;
-    let cancelled = false;
-    const timer = window.setTimeout(() => {
-      api
-        .discoverAIModels({
-          role: "text",
-          provider: aiSettings.text_provider,
-          base_url: aiSettings.text_base_url,
-          api_key: aiSettings.text_api_key,
-        })
-        .then((res) => {
-          if (cancelled) return;
-          setTextModels(res.models);
-          setTextNote(res.note);
-        })
-        .catch(() => {
-          // If live key lookup fails (e.g. offline), still populate curated Gemini list so dropdown stays usable
-          if (!cancelled && aiSettings.text_provider === "gemini" && aiSettings.text_api_key) {
-            api
-              .discoverAIModels({ role: "text", provider: "gemini", api_key: "" })
-              .then((fallback) => {
-                if (!cancelled) setTextModels(fallback.models);
-              })
-              .catch(() => {});
-          }
-        });
-    }, aiSettings.text_api_key ? 400 : 0);
-    return () => {
-      cancelled = true;
-      window.clearTimeout(timer);
-    };
-  }, [aiSettings.enabled, aiSettings.text_provider, aiSettings.text_api_key, aiSettings.text_base_url]);
-
-  // Auto-load compatible image models whenever provider or saved API key is ready
-  useEffect(() => {
-    if (!(aiSettings.enabled ?? true)) return;
-    if (
-      aiSettings.image_provider !== "auto_free" &&
-      aiSettings.image_provider !== "pollinations" &&
-      aiSettings.image_provider !== "cloudflare" &&
-      aiSettings.image_provider !== "huggingface" &&
-      aiSettings.image_provider !== "gemini_image" &&
-      aiSettings.image_provider !== "openai_image"
-    ) {
-      return;
-    }
-    let cancelled = false;
-    const timer = window.setTimeout(() => {
-      api
-        .discoverAIModels({
-          role: "image",
-          provider: aiSettings.image_provider,
-          base_url: aiSettings.image_base_url,
-          api_key: aiSettings.image_api_key,
-        })
-        .then((res) => {
-          if (cancelled) return;
-          setImageModels(res.models);
-          setImageNote(res.note);
-        })
-        .catch(() => {
-          if (!cancelled && (aiSettings.image_provider === "gemini_image" || aiSettings.image_provider === "openai_image") && aiSettings.image_api_key) {
-            api
-              .discoverAIModels({ role: "image", provider: aiSettings.image_provider, api_key: "" })
-              .then((fallback) => {
-                if (!cancelled) setImageModels(fallback.models);
-              })
-              .catch(() => {});
-          }
-        });
-    }, aiSettings.image_api_key ? 400 : 0);
-    return () => {
-      cancelled = true;
-      window.clearTimeout(timer);
-    };
-  }, [aiSettings.enabled, aiSettings.image_provider, aiSettings.image_api_key, aiSettings.image_base_url]);
-
-  const handleDetectModels = async (role: "text" | "image") => {
-    if (role === "text") {
-      setDetectingText(true);
-      setTextNote("");
-      try {
-        const res = await api.discoverAIModels({
-          role: "text",
-          provider: aiSettings.text_provider,
-          base_url: aiSettings.text_base_url,
-          api_key: aiSettings.text_api_key,
-        });
-        setTextModels(res.models);
-        setTextNote(res.note);
-        if (res.models.length > 0 && !res.models.some((m) => m.id === aiSettings.text_model)) {
-          updateAI({ text_model: res.models[0].id });
-        }
-      } catch (err) {
-        onError(err instanceof Error ? err.message : "Could not detect text models");
-      } finally {
-        setDetectingText(false);
-      }
-    } else {
-      setDetectingImage(true);
-      setImageNote("");
-      try {
-        const res = await api.discoverAIModels({
-          role: "image",
-          provider: aiSettings.image_provider,
-          base_url: aiSettings.image_base_url,
-          api_key: aiSettings.image_api_key,
-        });
-        setImageModels(res.models);
-        setImageNote(res.note);
-        if (res.models.length > 0 && !res.models.some((m) => m.id === aiSettings.image_model)) {
-          updateAI({ image_model: res.models[0].id });
-        }
-      } catch (err) {
-        onError(err instanceof Error ? err.message : "Could not detect image models");
-      } finally {
-        setDetectingImage(false);
-      }
-    }
-  };
+  const {
+    models: imageModels,
+    note: imageNote,
+    detecting: detectingImage,
+    detect: detectImageModels,
+  } = useRoleModels({
+    role: "image",
+    enabled: aiEnabled,
+    provider: aiSettings.image_provider,
+    baseUrl: aiSettings.image_base_url,
+    apiKey: aiSettings.image_api_key,
+    currentModel: aiSettings.image_model,
+    onSelectFallbackModel: selectImageModel,
+    onError,
+  });
 
   const pushGeneratedToTimeline = (list: ScenePlanItem[], mode: "replace" | "append") => {
-    const ready = list.filter((s) => s.image_info);
-    if (ready.length === 0) return;
-    const timelineItems: MediaTimelineItem[] = ready.map((s) => ({
-      id: `ai-${s.id}`,
-      info: { ...s.image_info!, filename: `Scene ${s.index} — ${s.summary}` },
-      duration: Math.max(1.5, s.duration),
-      trim_start: 0,
-      trim_end: null,
-      ken_burns: true,
-    }));
+    const timelineItems = scenesToTimelineItems(list);
+    if (timelineItems.length === 0) return;
     onApplyScenesToTimeline(timelineItems, mode);
     setAppliedToast(true);
     window.setTimeout(() => setAppliedToast(false), 2200);
@@ -257,7 +247,6 @@ export function AIStudioTab({
 
   const generatedCount = scenes.filter((s) => Boolean(s.image_info)).length;
   const remainingCount = scenes.length - generatedCount;
-  const aiEnabled = aiSettings.enabled ?? true;
 
   const handleToggleEnabled = () => {
     if (aiEnabled) {
@@ -613,7 +602,7 @@ export function AIStudioTab({
               <button
                 type="button"
                 disabled={detectingText || aiSettings.text_provider === "builtin"}
-                onClick={() => handleDetectModels("text")}
+                onClick={detectTextModels}
                 className="col-span-5 h-7.5 px-2 rounded-lg bg-zinc-800 hover:bg-zinc-700 disabled:opacity-45 text-[11px] text-zinc-200 font-medium inline-flex items-center justify-center gap-1 cursor-pointer"
               >
                 {detectingText ? (
@@ -671,7 +660,7 @@ export function AIStudioTab({
                     type="text"
                     value={aiSettings.text_model}
                     onChange={(e) => updateAI({ text_model: e.target.value })}
-                    placeholder="Text model ID (e.g. qwen2.5:3b, gemini-2.5-flash)"
+                    placeholder="Text model ID (e.g. qwen2.5:3b, gemini-helium)"
                     className="w-full h-7 px-2 rounded-lg bg-[#0E0E10] border border-zinc-800 text-[11px] text-zinc-200"
                   />
                 )}
@@ -719,7 +708,7 @@ export function AIStudioTab({
               <button
                 type="button"
                 disabled={detectingImage}
-                onClick={() => handleDetectModels("image")}
+                onClick={detectImageModels}
                 className="col-span-5 h-7.5 px-2 rounded-lg bg-zinc-800 hover:bg-zinc-700 disabled:opacity-45 text-[11px] text-zinc-200 font-medium inline-flex items-center justify-center gap-1 cursor-pointer"
               >
                 {detectingImage ? (

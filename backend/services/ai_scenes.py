@@ -164,6 +164,36 @@ def plan_scenes_offline(
     style_suffix = build_style_suffix(ai.style_preset, ai.custom_style)
     character_sheet = _extract_character_sheet_offline([b[0] for b in blocks])
 
+    def _new_group(beat: SceneBeatKind, p_idx: int, para: str, speaker: str | None, word_count: int) -> dict[str, Any]:
+        return {
+            "beat": beat,
+            "start_p": p_idx,
+            "end_p": p_idx,
+            "paras": [para],
+            "speakers": [speaker] if speaker else [],
+            "words": word_count,
+            "action_paras": 1 if beat == "action" else 0,
+        }
+
+    def _append_to_group(
+        cur: dict[str, Any],
+        p_idx: int,
+        para: str,
+        speaker: str | None,
+        word_count: int,
+        is_action: bool = False,
+        new_beat: SceneBeatKind | None = None,
+    ) -> None:
+        if new_beat is not None:
+            cur["beat"] = new_beat
+        cur["end_p"] = p_idx
+        cur["paras"].append(para)
+        cur["words"] += word_count
+        if is_action:
+            cur["action_paras"] += 1
+        if speaker and speaker not in cur["speakers"]:
+            cur["speakers"].append(speaker)
+
     # Group paragraphs into paced visual scenes
     groups: list[dict[str, Any]] = []
     for p_idx, (para, forced_break) in enumerate(blocks):
@@ -171,15 +201,7 @@ def plan_scenes_offline(
         word_count = max(1, len(para.split()))
 
         if not groups or forced_break:
-            groups.append({
-                "beat": beat,
-                "start_p": p_idx,
-                "end_p": p_idx,
-                "paras": [para],
-                "speakers": [speaker] if speaker else [],
-                "words": word_count,
-                "action_paras": 1 if beat == "action" else 0,
-            })
+            groups.append(_new_group(beat, p_idx, para, speaker, word_count))
             continue
 
         cur = groups[-1]
@@ -188,57 +210,21 @@ def plan_scenes_offline(
         # Anti-spam grouping rules:
         # 1) Ongoing conversation in same setting stays on ONE image until a major shift or ~160 words!
         if cur_beat == "dialogue" and beat == "dialogue" and not has_shift and cur["words"] < 160:
-            cur["end_p"] = p_idx
-            cur["paras"].append(para)
-            cur["words"] += word_count
-            if speaker and speaker not in cur["speakers"]:
-                cur["speakers"].append(speaker)
-            continue
-
+            _append_to_group(cur, p_idx, para, speaker, word_count)
         # 2) Short narration connecting two lines of the same conversation stays in the same dialogue scene
-        if cur_beat == "dialogue" and beat in ("establishing", "dramatic") and not has_shift and word_count < 45 and cur["words"] < 160:
-            cur["end_p"] = p_idx
-            cur["paras"].append(para)
-            cur["words"] += word_count
-            continue
-
-        # 3) Fight/action beats group 2-3 action paragraphs per key-beat image (so a fight gets 2-4 images, not 15!)
-        if cur_beat == "action" and beat == "action" and cur["action_paras"] < 3 and cur["words"] < 110:
-            cur["end_p"] = p_idx
-            cur["paras"].append(para)
-            cur["words"] += word_count
-            cur["action_paras"] += 1
-            if speaker and speaker not in cur["speakers"]:
-                cur["speakers"].append(speaker)
-            continue
-
+        elif cur_beat == "dialogue" and beat in ("establishing", "dramatic") and not has_shift and word_count < 45 and cur["words"] < 160:
+            _append_to_group(cur, p_idx, para, None, word_count)
+        # 3) Fight/action beats group 2-3 action paragraphs per key-beat image (2-4 images per fight, not 15!)
+        elif cur_beat == "action" and beat == "action" and cur["action_paras"] < 3 and cur["words"] < 110:
+            _append_to_group(cur, p_idx, para, speaker, word_count, is_action=True)
         # 4) Calm establishing/narrative paragraphs merge together until setting shifts or ~140 words
-        if cur_beat in ("establishing", "dramatic") and beat == cur_beat and not has_shift and cur["words"] < 140:
-            cur["end_p"] = p_idx
-            cur["paras"].append(para)
-            cur["words"] += word_count
-            continue
-
-        # 5) Transition from opening narration straight into first dialogue if opening was very brief (<30 words)
-        if cur_beat == "establishing" and beat == "dialogue" and cur["words"] < 30 and not has_shift:
-            cur["beat"] = "dialogue"
-            cur["end_p"] = p_idx
-            cur["paras"].append(para)
-            cur["words"] += word_count
-            if speaker and speaker not in cur["speakers"]:
-                cur["speakers"].append(speaker)
-            continue
-
-        # Start a new visual scene
-        groups.append({
-            "beat": beat,
-            "start_p": p_idx,
-            "end_p": p_idx,
-            "paras": [para],
-            "speakers": [speaker] if speaker else [],
-            "words": word_count,
-            "action_paras": 1 if beat == "action" else 0,
-        })
+        elif cur_beat in ("establishing", "dramatic") and beat == cur_beat and not has_shift and cur["words"] < 140:
+            _append_to_group(cur, p_idx, para, None, word_count)
+        # 5) Transition from brief opening narration (<30 words) straight into first dialogue
+        elif cur_beat == "establishing" and beat == "dialogue" and cur["words"] < 30 and not has_shift:
+            _append_to_group(cur, p_idx, para, speaker, word_count, new_beat="dialogue")
+        else:
+            groups.append(_new_group(beat, p_idx, para, speaker, word_count))
 
     # Cap excessive scene count on very long chapters to stay sensible (max ~12 scenes by merging smallest neighbors)
     while len(groups) > 12:

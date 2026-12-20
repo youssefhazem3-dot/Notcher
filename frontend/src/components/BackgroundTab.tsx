@@ -17,10 +17,13 @@ import type {
   MediaFitMode,
   MediaTimelineItem,
   MediaTransition,
-  Orientation,
   OutputQuality,
-  VideoInfo,
 } from "../types";
+import {
+  computeOutputSpec,
+  computeTimelineSpans,
+  formatTimecode,
+} from "../utils/media";
 
 interface BackgroundTabProps {
   mediaItems: MediaTimelineItem[];
@@ -64,115 +67,6 @@ const FIT_OPTIONS: { id: MediaFitMode; label: string; hint: string }[] = [
   { id: "stretch", label: "Auto-Fit", hint: "Stretch image durations to cover narration" },
   { id: "hold_last", label: "Hold Last", hint: "Hold the final frame if narration is longer" },
 ];
-
-const ASPECT_RATIOS: Record<Exclude<AspectPreset, "auto">, [number, number]> = {
-  "16:9": [16, 9],
-  "9:16": [9, 16],
-  "1:1": [1, 1],
-  "4:5": [4, 5],
-};
-
-export function computeOutputSpec(
-  primaryMedia: VideoInfo | null,
-  quality: OutputQuality,
-  aspectPreset: AspectPreset
-): {
-  w: number;
-  h: number;
-  ratio: number;
-  aspectLabel: string;
-  orientation: Orientation;
-  upscaled: boolean;
-  cropped: boolean;
-} {
-  const srcW = primaryMedia ? primaryMedia.width : 1920;
-  const srcH = primaryMedia ? primaryMedia.height : 1080;
-  const shortSide = Math.min(srcW, srcH);
-
-  const targets: Record<OutputQuality, number> = {
-    auto_1080p: Math.max(shortSide, 1080),
-    original: shortSide,
-    "720p": 720,
-    "1080p": 1080,
-    "1440p": 1440,
-  };
-  const desiredShort = targets[quality];
-
-  let outW: number;
-  let outH: number;
-  let aspectLabel: string;
-
-  if (aspectPreset !== "auto") {
-    const [rw, rh] = ASPECT_RATIOS[aspectPreset];
-    if (rw >= rh) {
-      outH = Math.max(2, Math.round(desiredShort / 2) * 2);
-      outW = Math.max(2, Math.round((outH * rw) / rh / 2) * 2);
-    } else {
-      outW = Math.max(2, Math.round(desiredShort / 2) * 2);
-      outH = Math.max(2, Math.round((outW * rh) / rw / 2) * 2);
-    }
-    aspectLabel = aspectPreset;
-  } else {
-    if (desiredShort === shortSide) {
-      outW = Math.max(2, Math.floor(srcW / 2) * 2);
-      outH = Math.max(2, Math.floor(srcH / 2) * 2);
-    } else {
-      const scale = desiredShort / Math.max(shortSide, 1);
-      outW = Math.max(2, Math.round((srcW * scale) / 2) * 2);
-      outH = Math.max(2, Math.round((srcH * scale) / 2) * 2);
-    }
-    aspectLabel = primaryMedia ? primaryMedia.aspect_label : "16:9";
-  }
-
-  const ratio = outW / outH;
-  const orientation: Orientation =
-    ratio < 0.85 ? "portrait" : ratio > 1.25 ? "landscape" : "square";
-  const srcRatio = srcW / srcH;
-  const cropped = Boolean(primaryMedia && Math.abs(ratio - srcRatio) > 0.03);
-  const upscaled = Boolean(primaryMedia && desiredShort > shortSide);
-
-  return { w: outW, h: outH, ratio, aspectLabel, orientation, upscaled, cropped };
-}
-
-export interface TimelineSpan {
-  item: MediaTimelineItem;
-  start: number;
-  end: number;
-}
-
-export function computeTimelineSpans(
-  items: MediaTimelineItem[],
-  transition: MediaTransition,
-  transitionDur = 0.4
-): { spans: TimelineSpan[]; totalDuration: number } {
-  const spans: TimelineSpan[] = [];
-  let cursor = 0;
-  for (let i = 0; i < items.length; i++) {
-    const item = items[i];
-    const dur = Math.max(0.5, item.duration);
-    let overlap = 0;
-    if (i > 0 && transition === "crossfade") {
-      overlap = Math.min(transitionDur, items[i - 1].duration * 0.35, dur * 0.35);
-    }
-    const start = Math.max(0, cursor - overlap);
-    const end = start + dur;
-    spans.push({ item, start, end });
-    cursor = end;
-  }
-  return { spans, totalDuration: cursor };
-}
-
-export function formatTimecode(sec: number): string {
-  const clamped = Math.max(0, sec);
-  const mins = Math.floor(clamped / 60);
-  const rem = clamped - mins * 60;
-  const whole = Math.floor(rem);
-  const tenths = Math.floor((rem - whole) * 10);
-  if (mins > 0) {
-    return `${mins}:${whole.toString().padStart(2, "0")}`;
-  }
-  return tenths > 0 ? `${whole}.${tenths}s` : `${whole}s`;
-}
 
 export function BackgroundTab({
   mediaItems,

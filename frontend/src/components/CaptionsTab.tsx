@@ -1,6 +1,7 @@
 import { Minus, Plus } from "lucide-react";
 import type { DetectedLanguage } from "../language";
 import type { CaptionPreset, CaptionSettings } from "../types";
+import { CAPTION_FONTS } from "../utils/media";
 
 interface CaptionsTabProps {
   settings: CaptionSettings;
@@ -12,16 +13,6 @@ const PRESETS: { id: CaptionPreset; label: string; defaultWords: number }[] = [
   { id: "karaoke", label: "Karaoke", defaultWords: 4 },
   { id: "clean_batch", label: "Clean Batch", defaultWords: 5 },
   { id: "reading_block", label: "Reading Block", defaultWords: 12 },
-];
-
-const FONT_OPTIONS: { id: string; label: string; tag: string }[] = [
-  { id: "Montserrat ExtraBold", label: "Montserrat", tag: "Bold Classic" },
-  { id: "Poppins", label: "Poppins", tag: "Modern Rounded" },
-  { id: "Bebas Neue", label: "Bebas Neue", tag: "Cinematic Tall" },
-  { id: "Playfair Display", label: "Playfair Display", tag: "Literary Serif" },
-  { id: "Cinzel", label: "Cinzel", tag: "Fantasy Carved" },
-  { id: "Inter", label: "Inter", tag: "Clean Minimal" },
-  { id: "Cairo", label: "Cairo", tag: "Arabic & Modern" },
 ];
 
 const HIGHLIGHT_SWATCHES = [
@@ -42,6 +33,61 @@ function isLightHex(hex: string): boolean {
   const g = parseInt(c.slice(2, 4), 16);
   const b = parseInt(c.slice(4, 6), 16);
   return 0.299 * r + 0.587 * g + 0.114 * b > 160;
+}
+
+function ColorSwatchRow({
+  label,
+  value,
+  swatches,
+  activeBorderClass,
+  pillBorderClass,
+  onChange,
+}: {
+  label: string;
+  value: string;
+  swatches: string[];
+  activeBorderClass: string;
+  pillBorderClass: string;
+  onChange: (hex: string) => void;
+}) {
+  return (
+    <div className="py-2 flex items-center justify-between gap-2">
+      <span className="text-zinc-200 shrink-0">{label}</span>
+      <div className="flex items-center gap-2">
+        <div className="flex items-center gap-1.5">
+          {swatches.map((hex) => (
+            <button
+              key={hex}
+              type="button"
+              onClick={() => onChange(hex)}
+              title={hex}
+              className={`w-4 h-4 rounded-full border transition-transform cursor-pointer ${
+                value.toUpperCase() === hex
+                  ? `${activeBorderClass} scale-115`
+                  : "border-zinc-700 hover:scale-110"
+              }`}
+              style={{ backgroundColor: hex }}
+            />
+          ))}
+        </div>
+        <label
+          className={`relative px-2 py-0.5 rounded-md text-[11px] font-mono font-semibold cursor-pointer select-none border ${pillBorderClass}`}
+          style={{
+            backgroundColor: value,
+            color: isLightHex(value) ? "#0E0E10" : "#FAFAFA",
+          }}
+        >
+          {value.toUpperCase()}
+          <input
+            type="color"
+            value={value}
+            onChange={(e) => onChange(e.target.value)}
+            className="absolute inset-0 opacity-0 cursor-pointer"
+          />
+        </label>
+      </div>
+    </div>
+  );
 }
 
 export function CaptionsTab({ settings, detectedLang, onChange }: CaptionsTabProps) {
@@ -96,7 +142,7 @@ export function CaptionsTab({ settings, detectedLang, onChange }: CaptionsTabPro
                 }}
                 className="h-8 px-2.5 rounded-lg bg-[#121215] border border-zinc-800 hover:border-zinc-700 text-xs text-zinc-100 focus:outline-none focus:border-amber-500/60 cursor-pointer"
               >
-                {FONT_OPTIONS.map((f) => (
+                {CAPTION_FONTS.map((f) => (
                   <option
                     key={f.id}
                     value={f.id}
@@ -134,80 +180,24 @@ export function CaptionsTab({ settings, detectedLang, onChange }: CaptionsTabPro
         </div>
 
         {/* Highlight Color */}
-        <div className="py-2 flex items-center justify-between gap-2">
-          <span className="text-zinc-200 shrink-0">Highlight</span>
-          <div className="flex items-center gap-2">
-            <div className="flex items-center gap-1.5">
-              {HIGHLIGHT_SWATCHES.map((hex) => (
-                <button
-                  key={hex}
-                  type="button"
-                  onClick={() => update({ highlight_color: hex })}
-                  title={hex}
-                  className={`w-4 h-4 rounded-full border transition-transform cursor-pointer ${
-                    settings.highlight_color.toUpperCase() === hex
-                      ? "border-white scale-115"
-                      : "border-zinc-700 hover:scale-110"
-                  }`}
-                  style={{ backgroundColor: hex }}
-                />
-              ))}
-            </div>
-            <label
-              className="relative px-2 py-0.5 rounded-md text-[11px] font-mono font-semibold cursor-pointer select-none border border-black/15"
-              style={{
-                backgroundColor: settings.highlight_color,
-                color: isLightHex(settings.highlight_color) ? "#0E0E10" : "#FAFAFA",
-              }}
-            >
-              {settings.highlight_color.toUpperCase()}
-              <input
-                type="color"
-                value={settings.highlight_color}
-                onChange={(e) => update({ highlight_color: e.target.value })}
-                className="absolute inset-0 opacity-0 cursor-pointer"
-              />
-            </label>
-          </div>
-        </div>
+        <ColorSwatchRow
+          label="Highlight"
+          value={settings.highlight_color}
+          swatches={HIGHLIGHT_SWATCHES}
+          activeBorderClass="border-white"
+          pillBorderClass="border-black/15"
+          onChange={(hex) => update({ highlight_color: hex })}
+        />
 
         {/* Base Text Color */}
-        <div className="py-2 flex items-center justify-between gap-2">
-          <span className="text-zinc-200 shrink-0">Text Color</span>
-          <div className="flex items-center gap-2">
-            <div className="flex items-center gap-1.5">
-              {TEXT_SWATCHES.map((hex) => (
-                <button
-                  key={hex}
-                  type="button"
-                  onClick={() => update({ text_color: hex })}
-                  title={hex}
-                  className={`w-4 h-4 rounded-full border transition-transform cursor-pointer ${
-                    settings.text_color.toUpperCase() === hex
-                      ? "border-amber-400 scale-115"
-                      : "border-zinc-700 hover:scale-110"
-                  }`}
-                  style={{ backgroundColor: hex }}
-                />
-              ))}
-            </div>
-            <label
-              className="relative px-2 py-0.5 rounded-md text-[11px] font-mono font-semibold cursor-pointer select-none border border-zinc-700"
-              style={{
-                backgroundColor: settings.text_color,
-                color: isLightHex(settings.text_color) ? "#0E0E10" : "#FAFAFA",
-              }}
-            >
-              {settings.text_color.toUpperCase()}
-              <input
-                type="color"
-                value={settings.text_color}
-                onChange={(e) => update({ text_color: e.target.value })}
-                className="absolute inset-0 opacity-0 cursor-pointer"
-              />
-            </label>
-          </div>
-        </div>
+        <ColorSwatchRow
+          label="Text Color"
+          value={settings.text_color}
+          swatches={TEXT_SWATCHES}
+          activeBorderClass="border-amber-400"
+          pillBorderClass="border-zinc-700"
+          onChange={(hex) => update({ text_color: hex })}
+        />
 
         {/* Words / Chunk */}
         <div className="py-2 flex items-center justify-between gap-3">

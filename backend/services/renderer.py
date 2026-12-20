@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import asyncio
 import shutil
-import subprocess
 import tempfile
 import uuid
 from dataclasses import dataclass, field
@@ -11,11 +10,17 @@ from typing import Optional
 
 from backend.models import RenderRequest, RenderStatus
 from backend.services.captions import write_ass_file
-from backend.services.ffmpeg_locator import FONTS_DIR, detect_best_encoder, find_ffmpeg
+from backend.services.ffmpeg_locator import (
+    FONTS_DIR,
+    build_h264_codec_args,
+    detect_best_encoder,
+    find_ffmpeg,
+    run_ffmpeg_with_progress,
+)
 from backend.services.media_timeline import build_timeline_video, resolve_timeline
 from backend.services.title_card import render_reddit_title_card
 from backend.services.tts import tts_provider
-from backend.services.video_probe import compute_target_dimensions, probe_video_info
+from backend.services.video_probe import compute_target_dimensions
 
 
 def escape_ffmpeg_filter_path(path: Path) -> str:
@@ -123,29 +128,7 @@ class RenderManager:
             )
 
         bg_input_args = (["-stream_loop", "-1"] if loop_bg else []) + ["-i", str(bg_video)]
-
-        if use_qsv:
-            video_codec_args = [
-                "-c:v",
-                "h264_qsv",
-                "-global_quality",
-                "18",
-                "-preset",
-                "medium",
-                "-pix_fmt",
-                "nv12",
-            ]
-        else:
-            video_codec_args = [
-                "-c:v",
-                "libx264",
-                "-preset",
-                "fast",
-                "-crf",
-                "18",
-                "-pix_fmt",
-                "yuv420p",
-            ]
+        video_codec_args = build_h264_codec_args(use_qsv, quality=18, cpu_preset="fast", qsv_preset="medium")
 
         if title_card_path and title_duration > 0:
             fade_d = min(0.18, title_duration * 0.25)
@@ -157,116 +140,56 @@ class RenderManager:
                 f"fade=t=out:st={fade_out_st:.3f}:d={fade_d:.3f}:alpha=1[card];"
                 f"[base][card]overlay=0:0:eof_action=pass:enable='between(t,0,{title_duration:.3f})'[vout]"
             )
-            cmd = [
-                ffmpeg,
-                "-y",
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                *bg_input_args,
-                "-i",
-                str(narration_audio),
-                "-loop",
-                "1",
-                "-t",
-                f"{card_loop_dur:.3f}",
-                "-i",
-                str(title_card_path),
-                "-filter_complex",
-                filter_complex,
-                "-map",
-                "[vout]",
-                "-map",
-                "1:a:0",
-                "-shortest",
-                *video_codec_args,
-                "-c:a",
-                "aac",
-                "-b:a",
-                "192k",
-                "-movflags",
-                "+faststart",
-                "-progress",
-                "pipe:1",
-                "-nostats",
-                str(temp_mp4),
+            filter_and_map = [
+                "-loop", "1", "-t", f"{card_loop_dur:.3f}", "-i", str(title_card_path),
+                "-filter_complex", filter_complex,
+                "-map", "[vout]",
+                "-map", "1:a:0",
             ]
         else:
-            cmd = [
-                ffmpeg,
-                "-y",
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                *bg_input_args,
-                "-i",
-                str(narration_audio),
-                "-map",
-                "0:v:0",
-                "-map",
-                "1:a:0",
-                "-shortest",
-                "-vf",
-                base_vf,
-                *video_codec_args,
-                "-c:a",
-                "aac",
-                "-b:a",
-                "192k",
-                "-movflags",
-                "+faststart",
-                "-progress",
-                "pipe:1",
-                "-nostats",
-                str(temp_mp4),
+            filter_and_map = [
+                "-map", "0:v:0",
+                "-map", "1:a:0",
+                "-vf", base_vf,
             ]
 
-        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        proc = await asyncio.create_subprocess_exec(
-            *cmd,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            creationflags=creationflags,
+        cmd = [
+            ffmpeg,
+            "-y",
+            "-hide_banner",
+            "-loglevel", "error",
+            *bg_input_args,
+            "-i", str(narration_audio),
+            *filter_and_map,
+            "-shortest",
+            *video_codec_args,
+            "-c:a", "aac",
+            "-b:a", "192k",
+            "-movflags", "+faststart",
+            "-progress", "pipe:1",
+            "-nostats",
+            str(temp_mp4),
+        ]
+
+        def on_encode_progress(ratio: float) -> None:
+            pct = progress_start + ratio * progress_span
+            self._emit(
+                job,
+                state="rendering",
+                stage_label=f"Rendering MP4 ({int(ratio * 100)}%)...",
+                progress=round(pct, 1),
+            )
+
+        def set_proc(p: Optional[asyncio.subprocess.Process]) -> None:
+            job.active_proc = p
+
+        return await run_ffmpeg_with_progress(
+            cmd=cmd,
+            expected_duration=total_duration,
+            cancel_event=job.cancel_event,
+            on_progress=on_encode_progress,
+            set_active_proc=set_proc,
         )
-        job.active_proc = proc
-
-        assert proc.stdout is not None
-        assert proc.stderr is not None
-
-        async def read_progress() -> None:
-            while True:
-                line_bytes = await proc.stdout.readline()
-                if not line_bytes:
-                    break
-                if job.cancel_event.is_set():
-                    try:
-                        proc.kill()
-                    except Exception:
-                        break
-                line = line_bytes.decode("utf-8", errors="replace").strip()
-                if line.startswith("out_time_us="):
-                    raw_val = line.split("=", 1)[1].strip()
-                    if raw_val.isdigit() and total_duration > 0:
-                        rendered_sec = int(raw_val) / 1_000_000.0
-                        ratio = min(1.0, max(0.0, rendered_sec / total_duration))
-                        pct = progress_start + ratio * progress_span
-                        self._emit(
-                            job,
-                            state="rendering",
-                            stage_label=f"Rendering MP4 ({int(ratio * 100)}%)...",
-                            progress=round(pct, 1),
-                        )
-
-        stderr_task = asyncio.create_task(proc.stderr.read())
-        await read_progress()
-        await proc.wait()
-        stderr_bytes = await stderr_task
-        job.active_proc = None
-
-        if job.cancel_event.is_set():
-            raise asyncio.CancelledError("Render cancelled by user.")
-
-        return proc.returncode == 0, stderr_bytes.decode("utf-8", errors="replace").strip()
 
     async def _run_job(self, job: RenderJob, req: RenderRequest) -> None:
         work_dir = Path(tempfile.mkdtemp(prefix="notcher_job_"))
@@ -296,6 +219,9 @@ class RenderManager:
                     progress=round(pct, 1),
                 )
 
+            def on_tts_status(message: str) -> None:
+                self._emit(job, state="tts", stage_label=message)
+
             synth = await tts_provider.synthesize_chapter(
                 text=req.text,
                 settings=req.voice,
@@ -303,6 +229,7 @@ class RenderManager:
                 title=req.title,
                 on_progress=on_tts_progress,
                 cancel_event=job.cancel_event,
+                on_status=on_tts_status,
             )
 
             if job.cancel_event.is_set():

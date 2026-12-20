@@ -14,7 +14,7 @@ from pydantic import BaseModel
 from PIL import Image, ImageOps
 
 from backend.models import VideoInfo
-from backend.services.ffmpeg_locator import find_ffmpeg
+from backend.services.ffmpeg_locator import SUBPROCESS_NO_WINDOW, find_ffmpeg
 from backend.services.video_probe import is_image_path, probe_video_info
 
 router = APIRouter(prefix="/media", tags=["media"])
@@ -175,12 +175,11 @@ async def media_thumbnail(path: str = Query(...)) -> Response:
                     "4",
                     str(thumb_path),
                 ]
-                creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-                res = subprocess.run(cmd, capture_output=True, timeout=10, creationflags=creationflags)
+                res = subprocess.run(cmd, capture_output=True, timeout=10, creationflags=SUBPROCESS_NO_WINDOW)
                 if res.returncode != 0 or not thumb_path.exists():
                     # Retry at t=0 for ultra-short clips
                     cmd[6] = "0"
-                    res = subprocess.run(cmd, capture_output=True, timeout=10, creationflags=creationflags)
+                    res = subprocess.run(cmd, capture_output=True, timeout=10, creationflags=SUBPROCESS_NO_WINDOW)
                 return res.returncode == 0 and thumb_path.exists()
 
             ok = await asyncio.to_thread(extract)

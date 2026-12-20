@@ -69,7 +69,7 @@ _EMBEDDING_OR_AUDIO_RE = re.compile(
 )
 
 _IMAGE_MODEL_RE = re.compile(
-    r"(imagen|dall-e|dalle|gpt-image|flux|stable-diffusion|sdxl|sd3|sd15|animagine|pony|juggernaut|dreamshaper|midjourney|ideogram|recraft|playground-v|kandinsky|kolors|pixart|hunyuan-image|image-gen|image-generation|-image\b|image-preview|turbo$)",
+    r"(imagen|nano-banana|dall-e|dalle|gpt-image|flux|stable-diffusion|sdxl|sd3|sd15|animagine|pony|juggernaut|dreamshaper|midjourney|ideogram|recraft|playground-v|kandinsky|kolors|pixart|hunyuan-image|image-gen|image-generation|-image\b|image-preview|turbo$)",
     re.IGNORECASE,
 )
 
@@ -125,11 +125,11 @@ def is_model_compatible_for_role(provider: str, model_id: str, role: ModelRole) 
 
     # For Gemini / OpenAI / HuggingFace image slots, explicitly block text-only LLMs
     if provider == "gemini_image":
-        if "imagen" in low or "-image" in low or "image-gen" in low:
+        if "imagen" in low or "nano-banana" in low or "-image" in low or "image-gen" in low:
             return True, ""
         return (
             False,
-            f"'{mid}' is a text-only Gemini model and cannot generate images. Choose an Imagen or Gemini Image model instead.",
+            f"'{mid}' is a text-only Gemini model and cannot generate images. Choose an Imagen, Nano Banana, or Gemini Image model instead.",
         )
 
     if _TEXT_ONLY_MODEL_RE.search(low) and not _IMAGE_MODEL_RE.search(low):
@@ -172,6 +172,27 @@ def aspect_to_openai_size(aspect_ratio: AspectPreset) -> str:
     if aspect_ratio == "4:5":
         return "1024x1536"
     return "1536x1024"
+
+
+async def _fetch_gemini_models(api_key: str) -> list[dict]:
+    try:
+        async with httpx.AsyncClient(timeout=8.0) as client:
+            res = await client.get(
+                "https://generativelanguage.googleapis.com/v1beta/models",
+                params={"key": api_key.strip()},
+            )
+            _raise_friendly_http_error(res, "Google Gemini")
+            return res.json().get("models") or []
+    except Exception as exc:
+        raise RuntimeError(f"Gemini model lookup failed: {_sanitize_error_text(str(exc))}")
+
+
+async def _fetch_openai_models(url: str, api_key: str) -> list[dict]:
+    headers = {"Authorization": f"Bearer {api_key.strip()}"} if api_key.strip() else {}
+    async with httpx.AsyncClient(timeout=8.0) as client:
+        res = await client.get(f"{url}/models", headers=headers)
+        res.raise_for_status()
+        return res.json().get("data") or []
 
 
 async def discover_models(
@@ -235,16 +256,7 @@ async def discover_models(
                     models=curated,
                     note="Enter your Gemini API key to live-detect all available text models.",
                 )
-            try:
-                async with httpx.AsyncClient(timeout=8.0) as client:
-                    res = await client.get(
-                        "https://generativelanguage.googleapis.com/v1beta/models",
-                        params={"key": api_key.strip()},
-                    )
-                    _raise_friendly_http_error(res, "Google Gemini")
-                    raw = res.json().get("models") or []
-            except Exception as exc:
-                raise RuntimeError(f"Gemini model lookup failed: {_sanitize_error_text(str(exc))}")
+            raw = await _fetch_gemini_models(api_key)
 
             kept: list[DiscoveredModel] = []
             filtered = 0
@@ -262,20 +274,26 @@ async def discover_models(
                 else:
                     filtered += 1
 
-            # Sort newest flash/pro models to the top
+            # Sort newest Helium & Flash models to the top
             def _gemini_rank(m: DiscoveredModel) -> tuple[int, str]:
                 low = m.id.lower()
-                if "3.5-flash" in low:
+                if low == "gemini-helium":
                     return (0, low)
-                if "3." in low and "flash" in low:
+                if "helium" in low:
                     return (1, low)
-                if "flash-lite" in low:
+                if "3.5-flash" in low:
                     return (2, low)
-                if "flash" in low:
+                if "3." in low and "flash" in low:
                     return (3, low)
-                if "pro" in low:
+                if "flash-lite" in low:
                     return (4, low)
-                return (5, low)
+                if "flash" in low:
+                    return (5, low)
+                if "hydrogen" in low or "carbon" in low or "neon" in low:
+                    return (6, low)
+                if "pro" in low:
+                    return (7, low)
+                return (8, low)
 
             kept.sort(key=_gemini_rank)
             return DiscoverModelsResponse(
@@ -286,14 +304,8 @@ async def discover_models(
 
         if provider == "openai_compat":
             url = (base_url.strip() or "https://api.openai.com/v1").rstrip("/")
-            headers = {}
-            if api_key.strip():
-                headers["Authorization"] = f"Bearer {api_key.strip()}"
             try:
-                async with httpx.AsyncClient(timeout=8.0) as client:
-                    res = await client.get(f"{url}/models", headers=headers)
-                    res.raise_for_status()
-                    raw = res.json().get("data") or []
+                raw = await _fetch_openai_models(url, api_key)
             except Exception as exc:
                 raise RuntimeError(f"Could not fetch models from {url}/models: {exc}")
 
@@ -357,16 +369,7 @@ async def discover_models(
                 models=curated,
                 note="Image-capable Gemini / Imagen models only (text-only Gemini models are hidden).",
             )
-        try:
-            async with httpx.AsyncClient(timeout=8.0) as client:
-                res = await client.get(
-                    "https://generativelanguage.googleapis.com/v1beta/models",
-                    params={"key": api_key.strip()},
-                )
-                res.raise_for_status()
-                raw = res.json().get("models") or []
-        except Exception as exc:
-            raise RuntimeError(f"Gemini image model lookup failed: {exc}")
+        raw = await _fetch_gemini_models(api_key)
 
         kept = []
         filtered = 0
@@ -393,11 +396,7 @@ async def discover_models(
         if not api_key.strip() and "api.openai.com" in url:
             return DiscoverModelsResponse(models=curated, note="Image generation models only.")
         try:
-            headers = {"Authorization": f"Bearer {api_key.strip()}"} if api_key.strip() else {}
-            async with httpx.AsyncClient(timeout=8.0) as client:
-                res = await client.get(f"{url}/models", headers=headers)
-                res.raise_for_status()
-                raw = res.json().get("data") or []
+            raw = await _fetch_openai_models(url, api_key)
         except Exception:
             return DiscoverModelsResponse(models=curated, note="Using curated OpenAI image models.")
 
@@ -712,20 +711,21 @@ async def _generate_smart_dual_image(
     cf_healthy = cf_configured and (now >= _cloudflare_backoff_until_ts)
     pol_ready_now = bool(_get_pollinations_key(ai)) or (now >= _pollinations_next_ready_ts)
 
+    async def _try_cf_then_pol() -> tuple[Path, str]:
+        try:
+            return await _generate_cloudflare_image(prompt, aspect_ratio, ai, dest_path, seed)
+        except Exception as cf_err:
+            try:
+                return await _generate_pollinations_image(
+                    prompt, aspect_ratio, ai, dest_path, seed, wait_for_cooldown=True
+                )
+            except Exception as pol_err:
+                raise RuntimeError(f"Cloudflare failed ({cf_err}) and Pollinations fallback failed ({pol_err})")
+
     # Decide primary order
     if prefer == "cloudflare":
         if cf_configured:
-            try:
-                return await _generate_cloudflare_image(prompt, aspect_ratio, ai, dest_path, seed)
-            except Exception as cf_err:
-                # Automatic failover to Pollinations (waiting out cooldown cleanly)
-                try:
-                    return await _generate_pollinations_image(
-                        prompt, aspect_ratio, ai, dest_path, seed, wait_for_cooldown=True
-                    )
-                except Exception as pol_err:
-                    raise RuntimeError(f"Cloudflare failed ({cf_err}) and Pollinations fallback failed ({pol_err})")
-        # Cloudflare not configured -> automatically use Pollinations!
+            return await _try_cf_then_pol()
         return await _generate_pollinations_image(
             prompt, aspect_ratio, ai, dest_path, seed, wait_for_cooldown=True
         )
@@ -751,16 +751,7 @@ async def _generate_smart_dual_image(
 
     # Pollinations is currently in cooldown!
     if cf_healthy:
-        try:
-            return await _generate_cloudflare_image(prompt, aspect_ratio, ai, dest_path, seed)
-        except Exception as cf_err:
-            # Cloudflare failed/exhausted -> fall back cleanly to Pollinations waiting out remaining cooldown
-            try:
-                return await _generate_pollinations_image(
-                    prompt, aspect_ratio, ai, dest_path, seed, wait_for_cooldown=True
-                )
-            except Exception as pol_err:
-                raise RuntimeError(f"Cloudflare failed ({cf_err}) and Pollinations fallback failed ({pol_err})")
+        return await _try_cf_then_pol()
 
     # Neither Cloudflare healthy nor Pollinations immediate -> wait out Pollinations cooldown cleanly
     return await _generate_pollinations_image(

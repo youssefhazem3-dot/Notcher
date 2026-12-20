@@ -2,8 +2,12 @@ from __future__ import annotations
 
 import asyncio
 import difflib
+import hashlib
+import json
 import re
-import subprocess
+import shutil
+import tempfile
+import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from pathlib import Path
@@ -12,13 +16,179 @@ from typing import Callable, Optional
 import edge_tts
 
 from backend.models import VoiceInfo, VoiceSettings
-from backend.services.ffmpeg_locator import find_ffmpeg
+from backend.services.ffmpeg_locator import SUBPROCESS_NO_WINDOW, find_ffmpeg
+from backend.services.novel_parser import normalize_chapter_text, split_into_paragraphs
 from backend.services.video_probe import probe_audio_duration
 
 
 TITLE_PAUSE_SECONDS = 0.75
 PARAGRAPH_PAUSE_SECONDS = 0.65
 SCENE_BREAK_PAUSE_SECONDS = 1.15
+
+TTS_CACHE_DIR = Path(tempfile.gettempdir()) / "notcher_tts_cache"
+TTS_CACHE_MAX_AGE_SECONDS = 7 * 24 * 3600  # auto-prune segments older than 7 days
+TTS_RECONNECT_MAX_WAIT_SECONDS = 180.0
+TTS_RECONNECT_POLL_SECONDS = 4.0
+
+
+def _segment_cache_key(
+    display_text: str,
+    tts_text: str,
+    display_prefix: str,
+    voice_id: str,
+    speed: float,
+    pitch: int,
+    is_title: bool,
+    normalize_novel_text: bool,
+) -> str:
+    payload = json.dumps(
+        {
+            "v": 2,
+            "display_text": display_text,
+            "tts_text": tts_text,
+            "display_prefix": display_prefix,
+            "voice_id": voice_id,
+            "speed": round(float(speed), 3),
+            "pitch": int(pitch),
+            "is_title": bool(is_title),
+            "norm": bool(normalize_novel_text),
+        },
+        ensure_ascii=False,
+        sort_keys=True,
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:28]
+
+
+def _load_cached_segment(
+    cache_key: str,
+    dest_mp3: Path,
+    paragraph_id: int,
+    cache_dir: Optional[Path] = None,
+) -> Optional[tuple[list[WordTiming], float]]:
+    base = cache_dir or TTS_CACHE_DIR
+    cached_mp3 = base / f"{cache_key}.mp3"
+    cached_meta = base / f"{cache_key}.json"
+    if not cached_mp3.exists() or not cached_meta.exists():
+        return None
+    try:
+        if cached_mp3.stat().st_size <= 0:
+            return None
+        meta = json.loads(cached_meta.read_text(encoding="utf-8"))
+        dur = float(meta.get("duration") or 0.0)
+        if dur <= 0:
+            return None
+        words = [
+            WordTiming(
+                text=str(w["text"]),
+                start=float(w["start"]),
+                end=float(w["end"]),
+                paragraph_id=paragraph_id,
+                silent_label=bool(w.get("silent_label", False)),
+            )
+            for w in (meta.get("words") or [])
+        ]
+        shutil.copy2(cached_mp3, dest_mp3)
+        # Touch mtime so active chapters stay fresh in LRU pruning
+        try:
+            cached_mp3.touch()
+            cached_meta.touch()
+        except Exception:
+            pass
+        return words, dur
+    except Exception:
+        return None
+
+
+def _save_cached_segment(
+    cache_key: str,
+    src_mp3: Path,
+    words: list[WordTiming],
+    duration: float,
+    cache_dir: Optional[Path] = None,
+) -> None:
+    if duration <= 0 or not src_mp3.exists() or src_mp3.stat().st_size <= 0:
+        return
+    base = cache_dir or TTS_CACHE_DIR
+    try:
+        base.mkdir(parents=True, exist_ok=True)
+        tmp_mp3 = base / f"{cache_key}.tmp.mp3"
+        tmp_meta = base / f"{cache_key}.tmp.json"
+        final_mp3 = base / f"{cache_key}.mp3"
+        final_meta = base / f"{cache_key}.json"
+
+        shutil.copy2(src_mp3, tmp_mp3)
+        tmp_mp3.replace(final_mp3)
+
+        payload = {
+            "duration": float(duration),
+            "words": [
+                {
+                    "text": w.text,
+                    "start": w.start,
+                    "end": w.end,
+                    "silent_label": bool(w.silent_label),
+                }
+                for w in words
+            ],
+        }
+        tmp_meta.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        tmp_meta.replace(final_meta)
+    except Exception:
+        pass
+
+
+def _prune_old_tts_cache(cache_dir: Optional[Path] = None) -> None:
+    base = cache_dir or TTS_CACHE_DIR
+    if not base.exists():
+        return
+    cutoff = time.time() - TTS_CACHE_MAX_AGE_SECONDS
+    try:
+        for f in base.iterdir():
+            if f.is_file():
+                try:
+                    if f.stat().st_mtime < cutoff:
+                        f.unlink(missing_ok=True)
+                except Exception:
+                    pass
+    except Exception:
+        pass
+
+
+def _is_network_disconnect_error(exc: Exception) -> bool:
+    """Detect internet drop / socket / DNS / WebSocket disconnect errors worth waiting to reconnect."""
+    if isinstance(exc, (ConnectionError, TimeoutError, OSError)):
+        return True
+    name = type(exc).__name__.lower()
+    msg = str(exc).lower()
+    net_tokens = (
+        "clienterror",
+        "clientconnector",
+        "serverdisconnected",
+        "wsserverhandshake",
+        "connect",
+        "getaddrinfo",
+        "name or service not known",
+        "temporary failure in name resolution",
+        "timed out",
+        "timeout",
+        "network",
+        "socket",
+        "reset by peer",
+        "broken pipe",
+        "ssl",
+        "502",
+        "503",
+        "504",
+    )
+    return any(tok in name or tok in msg for tok in net_tokens)
+
+
+async def _sleep_cancelable(seconds: float, cancel_event: Optional[asyncio.Event]) -> None:
+    end_ts = time.monotonic() + max(0.0, seconds)
+    while time.monotonic() < end_ts:
+        if cancel_event and cancel_event.is_set():
+            raise asyncio.CancelledError("Render cancelled during TTS.")
+        await asyncio.sleep(min(0.4, max(0.05, end_ts - time.monotonic())))
 
 
 @dataclass
@@ -158,28 +328,6 @@ DEFAULT_PREVIEW_LINE = (
 )
 
 _WORD_CORE_RE = re.compile(r"[^\w\u0600-\u06FF\u0590-\u05FF\u3040-\u30FF\u4E00-\u9FFF\uAC00-\uD7AF]+", re.UNICODE)
-
-
-def normalize_chapter_text(text: str) -> str:
-    """Preserve exact novel punctuation/quotes/dashes; only normalize line endings and stray spaces."""
-    cleaned = text.replace("\r\n", "\n").replace("\r", "\n")
-    cleaned = re.sub(r"[ \t]+", " ", cleaned)
-    cleaned = re.sub(r"\n[ \t]*\n+", "\n\n", cleaned)
-    return cleaned.strip()
-
-
-def split_into_paragraphs(text: str) -> list[str]:
-    """Split novel text on blank-line paragraph gaps (joining soft wraps inside each paragraph)."""
-    normalized = normalize_chapter_text(text)
-    if not normalized:
-        return []
-    raw_paras = re.split(r"\n[ \t]*\n+", normalized)
-    paragraphs: list[str] = []
-    for p in raw_paras:
-        joined = re.sub(r"\s*\n\s*", " ", p).strip()
-        if joined:
-            paragraphs.append(joined)
-    return paragraphs
 
 
 def _split_long_paragraph(para: str, max_chars: int = 1800) -> list[str]:
@@ -635,12 +783,11 @@ async def _stretch_tilde_words_in_mp3(
         "1",
         str(stretched_tmp),
     ]
-    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     proc = await asyncio.create_subprocess_exec(
         *cmd,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
-        creationflags=creationflags,
+        creationflags=SUBPROCESS_NO_WINDOW,
     )
     await proc.communicate()
     if proc.returncode != 0 or not stretched_tmp.exists() or stretched_tmp.stat().st_size == 0:
@@ -701,12 +848,11 @@ async def _generate_silence_mp3(ffmpeg: str, duration: float, dest: Path) -> flo
         "48k",
         str(dest),
     ]
-    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     proc = await asyncio.create_subprocess_exec(
         *cmd,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
-        creationflags=creationflags,
+        creationflags=SUBPROCESS_NO_WINDOW,
     )
     _, stderr = await proc.communicate()
     if proc.returncode != 0:
@@ -771,7 +917,6 @@ class EdgeTTSProvider(TTSProvider):
         return voices
 
     async def synthesize_preview(self, text: str, settings: VoiceSettings) -> bytes:
-        import tempfile
         from backend.services.novel_parser import parse_novel_paragraph
 
         raw_sample = extract_preview_sentence(text)
@@ -824,19 +969,23 @@ class EdgeTTSProvider(TTSProvider):
         cancel_event: Optional[asyncio.Event] = None,
         tts_text_override: Optional[str] = None,
         display_prefix: str = "",
+        on_reconnect_wait: Optional[Callable[[], None]] = None,
     ) -> tuple[list[WordTiming], float]:
         tts_text = (tts_text_override or "").strip() or _prepare_tts_input(chunk_text)
         if not _has_speakable_text(tts_text):
             return [], 0.0
 
         last_err: Optional[Exception] = None
-        for attempt in range(4):
+        non_net_attempts = 0
+        net_wait_started: Optional[float] = None
+
+        while True:
             if cancel_event and cancel_event.is_set():
                 raise asyncio.CancelledError("Render cancelled during TTS.")
             try:
                 # On retry after empty audio, fall back to alphanumeric+basic punctuation only
                 send_text = tts_text
-                if attempt >= 2:
+                if non_net_attempts >= 2:
                     send_text = re.sub(r"[^\w\s.,!?'\u0600-\u06FF\u0590-\u05FF\u3040-\u30FF\u4E00-\u9FFF\uAC00-\uD7AF]+", " ", tts_text)
                     send_text = re.sub(r"\s+", " ", send_text).strip()
                     if not _has_speakable_text(send_text):
@@ -906,13 +1055,28 @@ class EdgeTTSProvider(TTSProvider):
                 raise
             except Exception as exc:
                 last_err = exc
-                if attempt < 3:
-                    await asyncio.sleep(1.2 * (attempt + 1))
+                if _is_network_disconnect_error(exc):
+                    now = time.monotonic()
+                    if net_wait_started is None:
+                        net_wait_started = now
+                    elapsed = now - net_wait_started
+                    if elapsed < TTS_RECONNECT_MAX_WAIT_SECONDS:
+                        if on_reconnect_wait:
+                            on_reconnect_wait()
+                        await _sleep_cancelable(TTS_RECONNECT_POLL_SECONDS, cancel_event)
+                        continue
+                    break
+                else:
+                    non_net_attempts += 1
+                    if non_net_attempts < 4:
+                        await _sleep_cancelable(1.2 * non_net_attempts, cancel_event)
+                        continue
+                    break
 
         # If a short soundless/weird fragment still yields no audio, skip cleanly rather than failing the whole chapter
         if len(tts_text) <= 24 and "without sending any audio" in str(last_err).lower():
             return [], 0.0
-        raise RuntimeError(f"Edge TTS failed after 4 attempts: {last_err}")
+        raise RuntimeError(f"Edge TTS connection failed: {last_err}")
 
     async def synthesize_chapter(
         self,
@@ -956,105 +1120,112 @@ class EdgeTTSProvider(TTSProvider):
                     on_progress(completed_count, total_segments)
 
         await asyncio.gather(*(run_one(i, seg) for i, seg in enumerate(segments)))
+        return await _assemble_narration_audio(ffmpeg, segments, results, work_dir)
 
-        # Prepare reusable silence MP3 clips as needed
-        silence_cache: dict[float, tuple[Path, float]] = {}
-        needed_pauses = sorted({seg.pause_after for seg in segments if seg.pause_after > 0})
-        for pause_sec in needed_pauses:
-            s_path = work_dir / f"silence_{int(round(pause_sec * 1000))}ms.mp3"
-            actual_dur = await _generate_silence_mp3(ffmpeg, pause_sec, s_path)
-            silence_cache[pause_sec] = (s_path, actual_dur)
 
-        # Assemble exact timeline with zero drift
-        concat_files: list[Path] = []
-        all_words: list[WordTiming] = []
-        cumulative_offset = 0.0
-        title_duration = 0.0
-        title_pause = 0.0
+async def _assemble_narration_audio(
+    ffmpeg: str,
+    segments: list[_TTSSegment],
+    results: list[Optional[tuple[Path, list[WordTiming], float]]],
+    work_dir: Path,
+) -> SynthesisResult:
+    """Stitch synthesized segment MP3s with exact silence gaps into a single drift-free narration track."""
+    silence_cache: dict[float, tuple[Path, float]] = {}
+    needed_pauses = sorted({seg.pause_after for seg in segments if seg.pause_after > 0})
+    for pause_sec in needed_pauses:
+        s_path = work_dir / f"silence_{int(round(pause_sec * 1000))}ms.mp3"
+        actual_dur = await _generate_silence_mp3(ffmpeg, pause_sec, s_path)
+        silence_cache[pause_sec] = (s_path, actual_dur)
 
-        for idx, seg in enumerate(segments):
-            entry = results[idx]
-            assert entry is not None
-            mp3_path, seg_words, seg_dur = entry
-            if seg_dur <= 0 or not mp3_path.exists() or mp3_path.stat().st_size == 0:
-                continue
+    concat_files: list[Path] = []
+    all_words: list[WordTiming] = []
+    cumulative_offset = 0.0
+    title_duration = 0.0
+    title_pause = 0.0
 
-            concat_files.append(mp3_path)
+    for idx, seg in enumerate(segments):
+        entry = results[idx]
+        assert entry is not None
+        mp3_path, seg_words, seg_dur = entry
+        if seg_dur <= 0 or not mp3_path.exists() or mp3_path.stat().st_size == 0:
+            continue
 
-            if seg.is_title:
-                title_duration = round(seg_dur, 3)
-            else:
-                for w in seg_words:
-                    all_words.append(
-                        WordTiming(
-                            text=w.text,
-                            start=w.start + cumulative_offset,
-                            end=w.end + cumulative_offset,
-                            paragraph_id=seg.paragraph_id,
-                        )
-                    )
+        concat_files.append(mp3_path)
 
-            cumulative_offset += seg_dur
-
-            if seg.pause_after > 0:
-                s_path, s_dur = silence_cache[seg.pause_after]
-                concat_files.append(s_path)
-                if seg.is_title:
-                    title_pause = round(s_dur, 3)
-                cumulative_offset += s_dur
-
-        if not concat_files:
-            raise RuntimeError("No audio segments were produced by Edge TTS.")
-
-        if len(concat_files) == 1:
-            final_audio = concat_files[0]
-            total_duration = probe_audio_duration(str(final_audio)) or cumulative_offset
+        if seg.is_title:
+            title_duration = round(seg_dur, 3)
         else:
-            final_audio = work_dir / "narration.m4a"
-            concat_list = work_dir / "concat.txt"
-            concat_list.write_text(
-                "\n".join(f"file '{p.as_posix()}'" for p in concat_files),
-                encoding="utf-8",
-            )
-            cmd = [
-                ffmpeg,
-                "-y",
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-f",
-                "concat",
-                "-safe",
-                "0",
-                "-i",
-                str(concat_list),
-                "-c:a",
-                "aac",
-                "-b:a",
-                "192k",
-                "-ar",
-                "48000",
-                str(final_audio),
-            ]
-            creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-            proc = await asyncio.create_subprocess_exec(
-                *cmd,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                creationflags=creationflags,
-            )
-            _, stderr = await proc.communicate()
-            if proc.returncode != 0:
-                raise RuntimeError(f"Failed to concatenate narration segments: {stderr.decode(errors='replace')}")
-            total_duration = probe_audio_duration(str(final_audio)) or cumulative_offset
+            for w in seg_words:
+                all_words.append(
+                    WordTiming(
+                        text=w.text,
+                        start=w.start + cumulative_offset,
+                        end=w.end + cumulative_offset,
+                        paragraph_id=seg.paragraph_id,
+                        silent_label=w.silent_label,
+                    )
+                )
 
-        return SynthesisResult(
-            audio_path=final_audio,
-            duration=round(total_duration, 3),
-            words=all_words,
-            title_duration=title_duration,
-            title_pause=title_pause,
+        cumulative_offset += seg_dur
+
+        if seg.pause_after > 0:
+            s_path, s_dur = silence_cache[seg.pause_after]
+            concat_files.append(s_path)
+            if seg.is_title:
+                title_pause = round(s_dur, 3)
+            cumulative_offset += s_dur
+
+    if not concat_files:
+        raise RuntimeError("No audio segments were produced by TTS.")
+
+    if len(concat_files) == 1:
+        final_audio = concat_files[0]
+        total_duration = probe_audio_duration(str(final_audio)) or cumulative_offset
+    else:
+        final_audio = work_dir / "narration.m4a"
+        concat_list = work_dir / "concat.txt"
+        concat_list.write_text(
+            "\n".join(f"file '{p.as_posix()}'" for p in concat_files),
+            encoding="utf-8",
         )
+        cmd = [
+            ffmpeg,
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "concat",
+            "-safe",
+            "0",
+            "-i",
+            str(concat_list),
+            "-c:a",
+            "aac",
+            "-b:a",
+            "192k",
+            "-ar",
+            "48000",
+            str(final_audio),
+        ]
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            creationflags=SUBPROCESS_NO_WINDOW,
+        )
+        _, stderr = await proc.communicate()
+        if proc.returncode != 0:
+            raise RuntimeError(f"Failed to concatenate narration segments: {stderr.decode(errors='replace')}")
+        total_duration = probe_audio_duration(str(final_audio)) or cumulative_offset
+
+    return SynthesisResult(
+        audio_path=final_audio,
+        duration=round(total_duration, 3),
+        words=all_words,
+        title_duration=title_duration,
+        title_pause=title_pause,
+    )
 
 
 class HybridTTSProvider(TTSProvider):
@@ -1093,8 +1264,11 @@ class HybridTTSProvider(TTSProvider):
         title: str = "",
         on_progress: Optional[Callable[[int, int], None]] = None,
         cancel_event: Optional[asyncio.Event] = None,
+        on_status: Optional[Callable[[str], None]] = None,
     ) -> SynthesisResult:
         from backend.services.local_tts import is_local_voice, local_tts_provider
+
+        _prune_old_tts_cache()
 
         available_voices: list[VoiceInfo] = []
         try:
@@ -1116,15 +1290,13 @@ class HybridTTSProvider(TTSProvider):
         if not ffmpeg:
             raise RuntimeError("FFmpeg not found.")
 
-        # Concurrency caps: 2 for Online Edge TTS (rate-limit safe), 1 for Local ONNX CPU inference
-        online_sem = asyncio.Semaphore(2)
-        local_lock = asyncio.Lock()
-        completed_count = 0
         total_segments = len(segments)
         results: list[Optional[tuple[Path, list[WordTiming], float]]] = [None] * total_segments
+        pending_indices: list[tuple[int, _TTSSegment, VoiceSettings, str]] = []
+        completed_count = 0
 
-        async def run_one(idx: int, seg: _TTSSegment) -> None:
-            nonlocal completed_count
+        # 1) Fast-resume pass: immediately restore any segments already cached from an earlier run!
+        for idx, seg in enumerate(segments):
             seg_settings = settings.model_copy(
                 update={
                     "voice": seg.voice_id or settings.voice,
@@ -1132,6 +1304,37 @@ class HybridTTSProvider(TTSProvider):
                     "pitch": seg.pitch,
                 }
             )
+            cache_key = _segment_cache_key(
+                display_text=seg.text,
+                tts_text=seg.tts_text,
+                display_prefix=seg.display_prefix,
+                voice_id=seg_settings.voice,
+                speed=seg_settings.speed,
+                pitch=seg_settings.pitch,
+                is_title=seg.is_title,
+                normalize_novel_text=settings.normalize_novel_text,
+            )
+            out_mp3 = work_dir / f"seg_{idx:04d}.mp3"
+            cached = _load_cached_segment(cache_key, out_mp3, paragraph_id=seg.paragraph_id)
+            if cached is not None:
+                c_words, c_dur = cached
+                results[idx] = (out_mp3, c_words, c_dur)
+                completed_count += 1
+            else:
+                pending_indices.append((idx, seg, seg_settings, cache_key))
+
+        if completed_count > 0:
+            if on_progress:
+                on_progress(completed_count, total_segments)
+            if on_status and pending_indices:
+                on_status(f"Resumed {completed_count}/{total_segments} saved segments — continuing...")
+
+        # 2) Synthesize only missing segments, saving EVERY finished segment atomically to cache!
+        online_sem = asyncio.Semaphore(2)
+        local_lock = asyncio.Lock()
+
+        async def run_one(idx: int, seg: _TTSSegment, seg_settings: VoiceSettings, cache_key: str) -> None:
+            nonlocal completed_count
             out_mp3 = work_dir / f"seg_{idx:04d}.mp3"
 
             if is_local_voice(seg_settings.voice):
@@ -1152,6 +1355,13 @@ class HybridTTSProvider(TTSProvider):
                 async with online_sem:
                     if cancel_event and cancel_event.is_set():
                         raise asyncio.CancelledError("Render cancelled.")
+
+                    def notify_wait() -> None:
+                        if on_status:
+                            on_status(
+                                f"Connection lost — waiting to reconnect ({completed_count}/{total_segments} saved)..."
+                            )
+
                     words, dur = await self.online._synthesize_single_chunk(
                         chunk_text=seg.text,
                         settings=seg_settings,
@@ -1160,114 +1370,36 @@ class HybridTTSProvider(TTSProvider):
                         cancel_event=cancel_event,
                         tts_text_override=seg.tts_text,
                         display_prefix=seg.display_prefix,
+                        on_reconnect_wait=notify_wait,
                     )
+
+            if dur > 0 and out_mp3.exists() and out_mp3.stat().st_size > 0:
+                _save_cached_segment(cache_key, out_mp3, words, dur)
 
             results[idx] = (out_mp3, words, dur)
             completed_count += 1
             if on_progress:
                 on_progress(completed_count, total_segments)
 
-        await asyncio.gather(*(run_one(i, seg) for i, seg in enumerate(segments)))
-
-        # Prepare reusable silence MP3 clips as needed
-        silence_cache: dict[float, tuple[Path, float]] = {}
-        needed_pauses = sorted({seg.pause_after for seg in segments if seg.pause_after > 0})
-        for pause_sec in needed_pauses:
-            s_path = work_dir / f"silence_{int(round(pause_sec * 1000))}ms.mp3"
-            actual_dur = await _generate_silence_mp3(ffmpeg, pause_sec, s_path)
-            silence_cache[pause_sec] = (s_path, actual_dur)
-
-        # Assemble exact timeline with zero drift
-        concat_files: list[Path] = []
-        all_words: list[WordTiming] = []
-        cumulative_offset = 0.0
-        title_duration = 0.0
-        title_pause = 0.0
-
-        for idx, seg in enumerate(segments):
-            entry = results[idx]
-            assert entry is not None
-            mp3_path, seg_words, seg_dur = entry
-            if seg_dur <= 0 or not mp3_path.exists() or mp3_path.stat().st_size == 0:
-                continue
-
-            concat_files.append(mp3_path)
-
-            if seg.is_title:
-                title_duration = round(seg_dur, 3)
-            else:
-                for w in seg_words:
-                    all_words.append(
-                        WordTiming(
-                            text=w.text,
-                            start=w.start + cumulative_offset,
-                            end=w.end + cumulative_offset,
-                            paragraph_id=seg.paragraph_id,
-                            silent_label=w.silent_label,
-                        )
+        if pending_indices:
+            try:
+                await asyncio.gather(
+                    *(
+                        run_one(idx, seg, seg_settings, cache_key)
+                        for idx, seg, seg_settings, cache_key in pending_indices
                     )
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                if completed_count > 0:
+                    raise RuntimeError(
+                        f"Narration interrupted at {completed_count}/{total_segments} ({exc}). "
+                        f"All {completed_count} finished parts are saved — click Render Full Video once back online to continue."
+                    ) from exc
+                raise
 
-            cumulative_offset += seg_dur
-
-            if seg.pause_after > 0:
-                s_path, s_dur = silence_cache[seg.pause_after]
-                concat_files.append(s_path)
-                if seg.is_title:
-                    title_pause = round(s_dur, 3)
-                cumulative_offset += s_dur
-
-        if not concat_files:
-            raise RuntimeError("No audio segments were produced by TTS.")
-
-        if len(concat_files) == 1:
-            final_audio = concat_files[0]
-            total_duration = probe_audio_duration(str(final_audio)) or cumulative_offset
-        else:
-            final_audio = work_dir / "narration.m4a"
-            concat_list = work_dir / "concat.txt"
-            concat_list.write_text(
-                "\n".join(f"file '{p.as_posix()}'" for p in concat_files),
-                encoding="utf-8",
-            )
-            cmd = [
-                ffmpeg,
-                "-y",
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-f",
-                "concat",
-                "-safe",
-                "0",
-                "-i",
-                str(concat_list),
-                "-c:a",
-                "aac",
-                "-b:a",
-                "192k",
-                "-ar",
-                "48000",
-                str(final_audio),
-            ]
-            creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-            proc = await asyncio.create_subprocess_exec(
-                *cmd,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                creationflags=creationflags,
-            )
-            _, stderr = await proc.communicate()
-            if proc.returncode != 0:
-                raise RuntimeError(f"Failed to concatenate narration segments: {stderr.decode(errors='replace')}")
-            total_duration = probe_audio_duration(str(final_audio)) or cumulative_offset
-
-        return SynthesisResult(
-            audio_path=final_audio,
-            duration=round(total_duration, 3),
-            words=all_words,
-            title_duration=title_duration,
-            title_pause=title_pause,
-        )
+        return await _assemble_narration_audio(ffmpeg, segments, results, work_dir)
 
 
 edge_tts_provider = EdgeTTSProvider()

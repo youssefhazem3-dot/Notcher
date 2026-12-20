@@ -4,14 +4,15 @@ import asyncio
 import io
 import re
 import subprocess
+import tempfile
 import wave
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Optional
 
 import numpy as np
 
 from backend.models import VoiceInfo, VoiceSettings
-from backend.services.ffmpeg_locator import PROJECT_ROOT, find_ffmpeg
+from backend.services.ffmpeg_locator import PROJECT_ROOT, SUBPROCESS_NO_WINDOW, find_ffmpeg
 from backend.services.video_probe import probe_audio_duration
 
 MODELS_DIR = PROJECT_ROOT / "assets" / "models"
@@ -87,10 +88,6 @@ def _float32_to_wav_bytes(samples: np.ndarray, sample_rate: int) -> bytes:
     return buf.getvalue()
 
 
-def _write_float32_wav(samples: np.ndarray, sample_rate: int, dest: Path) -> None:
-    dest.write_bytes(_float32_to_wav_bytes(samples, sample_rate))
-
-
 def _encode_wav_to_audio(
     ffmpeg: str,
     wav_bytes: bytes,
@@ -120,8 +117,7 @@ def _encode_wav_to_audio(
     else:
         cmd.extend(["-f", "mp3", "-c:a", "libmp3lame", "-b:a", "128k", "pipe:1"])
 
-    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-    res = subprocess.run(cmd, input=wav_bytes, capture_output=True, creationflags=creationflags)
+    res = subprocess.run(cmd, input=wav_bytes, capture_output=True, creationflags=SUBPROCESS_NO_WINDOW)
     if res.returncode != 0:
         raise RuntimeError(f"FFmpeg audio encode failed: {res.stderr.decode(errors='replace').strip()}")
     return res.stdout
@@ -266,7 +262,6 @@ class LocalTTSProvider:
         raise ValueError(f"Unknown local voice id: {voice_id}")
 
     async def synthesize_preview(self, text: str, settings: VoiceSettings) -> bytes:
-        import tempfile
         from backend.services.novel_parser import parse_novel_paragraph
         from backend.services.tts import (
             _stretch_tilde_words_in_mp3,
@@ -409,121 +404,6 @@ class LocalTTSProvider:
         if not is_title and seg_words:
             seg_words = prepend_silent_prefix(seg_words, display_prefix, paragraph_id)
         return seg_words, actual_dur
-
-    async def synthesize_chapter(
-        self,
-        text: str,
-        settings: VoiceSettings,
-        work_dir: Path,
-        title: str = "",
-        on_progress: Optional[Callable[[int, int], None]] = None,
-        cancel_event: Optional[asyncio.Event] = None,
-    ):
-        from backend.services.tts import (
-            SynthesisResult,
-            WordTiming,
-            _build_segments,
-            _has_speakable_text,
-            _prepare_tts_input,
-            interpolate_sentence_words,
-        )
-
-        segments = _build_segments(text, title=title, max_chars=1800)
-        if not segments:
-            raise ValueError("Chapter text has no speakable words.")
-
-        ffmpeg = find_ffmpeg()
-        if not ffmpeg:
-            raise RuntimeError("FFmpeg not found.")
-
-        def synth_all() -> SynthesisResult:
-            all_audio: list[np.ndarray] = []
-            all_words: list[WordTiming] = []
-            sample_rate = 24000
-            cumulative_sec = 0.0
-            title_duration = 0.0
-            title_pause = 0.0
-            total = len(segments)
-
-            for idx, seg in enumerate(segments):
-                if cancel_event and cancel_event.is_set():
-                    raise asyncio.CancelledError("Render cancelled.")
-
-                if seg.is_title:
-                    speak = _prepare_tts_input(seg.text)
-                    samples, sample_rate = self._synth_text_samples(speak, settings)
-                    dur = len(samples) / float(sample_rate)
-                    all_audio.append(samples)
-                    title_duration = round(dur, 3)
-                    cumulative_sec += dur
-                else:
-                    # Sentence-level synthesis gives exact millisecond sync at every sentence start
-                    sentences = _split_into_sentences(seg.text)
-                    for s_idx, sent in enumerate(sentences):
-                        if cancel_event and cancel_event.is_set():
-                            raise asyncio.CancelledError("Render cancelled.")
-                        speak = _prepare_tts_input(sent)
-                        if not _has_speakable_text(speak):
-                            continue
-                        samples, sample_rate = self._synth_text_samples(speak, settings)
-                        dur = len(samples) / float(sample_rate)
-                        if dur <= 0.01:
-                            continue
-
-                        sent_words = interpolate_sentence_words(sent, cumulative_sec, dur)
-                        for w in sent_words:
-                            all_words.append(
-                                WordTiming(
-                                    text=w.text,
-                                    start=w.start,
-                                    end=w.end,
-                                    paragraph_id=seg.paragraph_id,
-                                )
-                            )
-                        all_audio.append(samples)
-                        cumulative_sec += dur
-
-                        if s_idx < len(sentences) - 1:
-                            gap_samples = np.zeros(int(round(sample_rate * SENTENCE_PAUSE_SEC)), dtype=np.float32)
-                            all_audio.append(gap_samples)
-                            cumulative_sec += len(gap_samples) / float(sample_rate)
-
-                if seg.pause_after > 0:
-                    pause_samples = np.zeros(int(round(sample_rate * seg.pause_after)), dtype=np.float32)
-                    all_audio.append(pause_samples)
-                    pause_dur = len(pause_samples) / float(sample_rate)
-                    if seg.is_title:
-                        title_pause = round(pause_dur, 3)
-                    cumulative_sec += pause_dur
-
-                if on_progress:
-                    on_progress(idx + 1, total)
-
-            if not all_audio:
-                raise RuntimeError("Local TTS produced no audio.")
-
-            combined = np.concatenate(all_audio)
-            wav_bytes = _float32_to_wav_bytes(combined, sample_rate)
-            final_audio = work_dir / "narration.m4a"
-            _encode_wav_to_audio(
-                ffmpeg,
-                wav_bytes,
-                settings.pitch,
-                sample_rate,
-                out_format="m4a",
-                out_path=final_audio,
-            )
-            probed_dur = probe_audio_duration(str(final_audio)) or cumulative_sec
-
-            return SynthesisResult(
-                audio_path=final_audio,
-                duration=round(probed_dur, 3),
-                words=all_words,
-                title_duration=title_duration,
-                title_pause=title_pause,
-            )
-
-        return await asyncio.to_thread(synth_all)
 
 
 local_tts_provider = LocalTTSProvider()

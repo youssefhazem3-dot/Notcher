@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Optional
 
 from backend.services.config_store import load_config, save_config
+from backend.services.ffmpeg_locator import PROJECT_ROOT, SUBPROCESS_NO_WINDOW
 
 
 def suggest_filename(chapter_text: str) -> str:
@@ -42,19 +43,6 @@ $result = $dlg.ShowDialog($owner)
 $owner.Dispose()
 if ($result -eq [System.Windows.Forms.DialogResult]::OK) {{ $dlg.FileNames | ForEach-Object {{ Write-Output $_ }} }}
 """
-    elif mode == "open_video":
-        ps_script = f"""
-Add-Type -AssemblyName System.Windows.Forms
-$owner = New-Object System.Windows.Forms.Form
-$owner.TopMost = $true
-$dlg = New-Object System.Windows.Forms.OpenFileDialog
-$dlg.Title = 'Attach Background Video'
-$dlg.InitialDirectory = '{init_dir}'
-$dlg.Filter = 'Video Files (*.mp4;*.mov;*.mkv;*.webm;*.avi;*.m4v)|*.mp4;*.mov;*.mkv;*.webm;*.avi;*.m4v|All Files (*.*)|*.*'
-$result = $dlg.ShowDialog($owner)
-$owner.Dispose()
-if ($result -eq [System.Windows.Forms.DialogResult]::OK) {{ Write-Output $dlg.FileName }}
-"""
     else:
         ps_script = f"""
 Add-Type -AssemblyName System.Windows.Forms
@@ -70,12 +58,11 @@ $result = $dlg.ShowDialog($owner)
 $owner.Dispose()
 if ($result -eq [System.Windows.Forms.DialogResult]::OK) {{ Write-Output $dlg.FileName }}
 """
-    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     res = subprocess.run(
         ["powershell", "-NoProfile", "-STA", "-WindowStyle", "Hidden", "-Command", ps_script],
         capture_output=True,
         text=True,
-        creationflags=creationflags,
+        creationflags=SUBPROCESS_NO_WINDOW,
     )
     if res.returncode != 0:
         return [] if mode == "open_media" else ""
@@ -123,17 +110,7 @@ def _run_tk_dialog_cli(mode: str, initial_dir: str, initial_file: str) -> None:
         return
 
     selected = ""
-    if mode == "open_video":
-        selected = filedialog.askopenfilename(
-            parent=root,
-            title="Attach Background Video",
-            initialdir=initial_dir or str(Path.home() / "Videos"),
-            filetypes=[
-                ("Video Files", "*.mp4 *.mov *.mkv *.webm *.avi *.m4v"),
-                ("All Files", "*.*"),
-            ],
-        )
-    elif mode == "save_mp4":
+    if mode == "save_mp4":
         selected = filedialog.asksaveasfilename(
             parent=root,
             title="Save Rendered Video As",
@@ -152,7 +129,6 @@ async def _invoke_dialog_subprocess(
     initial_dir: Optional[str] = None,
     initial_file: Optional[str] = None,
 ) -> dict:
-    project_root = str(Path(__file__).resolve().parents[2])
     cmd = [
         sys.executable,
         "-m",
@@ -164,13 +140,12 @@ async def _invoke_dialog_subprocess(
         "--initial-file",
         initial_file or "",
     ]
-    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     proc = await asyncio.create_subprocess_exec(
         *cmd,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
-        cwd=project_root,
-        creationflags=creationflags,
+        cwd=str(PROJECT_ROOT),
+        creationflags=SUBPROCESS_NO_WINDOW,
     )
     stdout, _ = await proc.communicate()
     if proc.returncode != 0:
@@ -194,18 +169,6 @@ async def pick_background_media() -> list[str]:
     if paths:
         save_config({"last_video_dir": str(Path(paths[0]).parent)})
     return paths
-
-
-async def pick_background_video() -> Optional[str]:
-    cfg = load_config()
-    initial_dir = cfg.get("last_video_dir")
-    if initial_dir and not Path(initial_dir).exists():
-        initial_dir = None
-    payload = await _invoke_dialog_subprocess("open_video", initial_dir=initial_dir)
-    path = payload.get("path") or None
-    if path:
-        save_config({"last_video_dir": str(Path(path).parent)})
-    return path
 
 
 async def pick_save_mp4_path(chapter_text: str = "") -> Optional[str]:
@@ -250,7 +213,7 @@ def open_file_default(path: str) -> bool:
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--mode", required=True, choices=["open_media", "open_video", "save_mp4"])
+    parser.add_argument("--mode", required=True, choices=["open_media", "save_mp4"])
     parser.add_argument("--initial-dir", default="")
     parser.add_argument("--initial-file", default="")
     args = parser.parse_args()

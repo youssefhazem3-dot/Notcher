@@ -2,14 +2,14 @@ from __future__ import annotations
 
 import asyncio
 import math
-import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Optional
 
 from PIL import Image, ImageOps
 
-from backend.models import MediaFitMode, MediaKind, MediaTimelineItem, MediaTransition, RenderRequest, VideoInfo
+from backend.models import MediaKind, MediaTimelineItem, MediaTransition, RenderRequest, VideoInfo
+from backend.services.ffmpeg_locator import build_h264_codec_args, run_ffmpeg_with_progress
 from backend.services.video_probe import probe_video_info
 
 TIMELINE_FPS = 30
@@ -167,19 +167,17 @@ def resolve_timeline(req: RenderRequest, audio_duration: float) -> ResolvedTimel
                 )
             )
 
+    def crossfade_overlap(prev_dur: float, cur_dur: float) -> float:
+        if req.media_transition == "crossfade" and req.transition_duration > 0.05:
+            return min(req.transition_duration, prev_dur * 0.35, cur_dur * 0.35)
+        return 0.0
+
     def estimate_cycle_len(segs: list[ResolvedSegment]) -> float:
         if not segs:
             return 0.0
         total = segs[0].duration
         for idx in range(1, len(segs)):
-            overlap = 0.0
-            if req.media_transition == "crossfade" and req.transition_duration > 0.05:
-                overlap = min(
-                    req.transition_duration,
-                    segs[idx - 1].duration * 0.35,
-                    segs[idx].duration * 0.35,
-                )
-            total += segs[idx].duration - overlap
+            total += segs[idx].duration - crossfade_overlap(segs[idx - 1].duration, segs[idx].duration)
         return max(0.5, total)
 
     cycle_len = estimate_cycle_len(segments)
@@ -194,13 +192,7 @@ def resolve_timeline(req: RenderRequest, audio_duration: float) -> ResolvedTimel
             if acc >= target_audio + 0.4 and pruned:
                 break
             pruned.append(seg)
-            overlap = 0.0
-            if idx > 0 and req.media_transition == "crossfade" and req.transition_duration > 0.05:
-                overlap = min(
-                    req.transition_duration,
-                    segments[idx - 1].duration * 0.35,
-                    seg.duration * 0.35,
-                )
+            overlap = crossfade_overlap(segments[idx - 1].duration, seg.duration) if idx > 0 else 0.0
             acc += seg.duration - overlap
         # Clamp the final segment if it's way longer than needed (saves huge render time on 10-min background clips)
         if pruned:
@@ -394,21 +386,7 @@ async def build_timeline_video(
     filter_complex = ";".join(filter_parts)
 
     async def run_pass(hw: bool) -> tuple[bool, str]:
-        if hw:
-            codec_args = [
-                "-c:v", "h264_qsv",
-                "-global_quality", "16",
-                "-preset", "fast",
-                "-pix_fmt", "nv12",
-            ]
-        else:
-            codec_args = [
-                "-c:v", "libx264",
-                "-preset", "veryfast",
-                "-crf", "16",
-                "-pix_fmt", "yuv420p",
-            ]
-
+        codec_args = build_h264_codec_args(hw, quality=16, cpu_preset="veryfast", qsv_preset="fast")
         cmd = [
             ffmpeg,
             "-y",
@@ -424,50 +402,13 @@ async def build_timeline_video(
             "-nostats",
             str(out_mp4),
         ]
-
-        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        proc = await asyncio.create_subprocess_exec(
-            *cmd,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            creationflags=creationflags,
+        return await run_ffmpeg_with_progress(
+            cmd=cmd,
+            expected_duration=max(0.5, timeline.effective_cycle_duration),
+            cancel_event=cancel_event,
+            on_progress=on_progress,
+            set_active_proc=set_active_proc,
         )
-        if set_active_proc:
-            set_active_proc(proc)
-
-        assert proc.stdout is not None
-        assert proc.stderr is not None
-
-        expected_dur = max(0.5, timeline.effective_cycle_duration)
-
-        async def read_prog() -> None:
-            while True:
-                line_bytes = await proc.stdout.readline()
-                if not line_bytes:
-                    break
-                if cancel_event.is_set():
-                    try:
-                        proc.kill()
-                    except Exception:
-                        break
-                line = line_bytes.decode("utf-8", errors="replace").strip()
-                if line.startswith("out_time_us="):
-                    val = line.split("=", 1)[1].strip()
-                    if val.isdigit() and on_progress:
-                        ratio = min(1.0, max(0.0, (int(val) / 1_000_000.0) / expected_dur))
-                        on_progress(ratio)
-
-        stderr_task = asyncio.create_task(proc.stderr.read())
-        await read_prog()
-        await proc.wait()
-        stderr_bytes = await stderr_task
-        if set_active_proc:
-            set_active_proc(None)
-
-        if cancel_event.is_set():
-            raise asyncio.CancelledError("Render cancelled by user.")
-
-        return proc.returncode == 0, stderr_bytes.decode("utf-8", errors="replace").strip()
 
     ok, err = await run_pass(use_qsv)
     if not ok and use_qsv:
