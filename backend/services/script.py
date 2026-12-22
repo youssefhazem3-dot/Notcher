@@ -7,6 +7,8 @@ import re
 from dataclasses import dataclass
 from typing import Any, Optional, get_args
 
+import httpx
+
 from backend.models import AISettings, LineEmotion, ScriptLine
 from backend.services.novel_parser import (
     _ORNAMENT_RE,
@@ -496,10 +498,14 @@ _DIRECTOR_PROMPT = (
 )
 
 
+class UnreadableReply(ValueError):
+    """The model replied with something other than the requested JSON."""
+
+
 def _parse_direction(raw: str) -> dict[int, dict[str, Any]]:
     start, end = raw.find("{"), raw.rfind("}")
     if not 0 <= start < end:
-        raise ValueError("the model did not reply with JSON")
+        raise UnreadableReply("the model did not reply with JSON")
     out: dict[int, dict[str, Any]] = {}
     for item in json.loads(raw[start : end + 1]).get("lines") or []:
         if isinstance(item, dict) and str(item.get("i", "")).strip().isdigit():
@@ -535,52 +541,63 @@ def _apply_direction(line: ScriptLine, item: dict[str, Any]) -> ScriptLine:
     return line.model_copy(update=update)
 
 
-async def direct_script(
-    lines: list[ScriptLine], ai: AISettings, known_characters: list[str]
-) -> tuple[list[ScriptLine], str]:
-    """Ask the text model to direct every line. Returns the script and a note about any gaps."""
-    from backend.services.ai_providers import call_text_brain
+class DirectionProblem(Exception):
+    """Why a section could not be directed. Kinds: busy (wait), blocked (try fewer lines), fatal."""
 
-    result = list(lines)
+    def __init__(self, kind: str, reason: str, retry_after: Optional[float] = None) -> None:
+        super().__init__(reason)
+        self.kind, self.retry_after = kind, retry_after
+
+
+async def direct_script(
+    lines: list[ScriptLine],
+    ai: AISettings,
+    known_characters: list[str],
+    line_ids: Optional[list[str]] = None,
+    with_context: bool = True,
+) -> list[ScriptLine]:
+    """Ask the text model to direct one section of the script; other lines come back unchanged."""
+    from backend.services.ai_providers import (
+        _BlockedReplyError,
+        _ProviderBusyError,
+        _QuotaExceededError,
+        call_text_brain,
+    )
+
+    wanted = set(line_ids) if line_ids is not None else None
+    chunk = [i for i, x in enumerate(lines) if wanted is None or x.id in wanted][:AI_LINES_PER_CALL]
+    if not chunk:
+        return lines
     names = list(dict.fromkeys([*known_characters, *(n for n, _, _ in script_characters(lines))]))
-    problems: list[str] = []
-    done = 0
-    starts = range(0, len(lines), AI_LINES_PER_CALL)
 
     def label(line: ScriptLine, with_speaker: bool = False) -> str:
         if line.kind != "dialogue":
             return "N"
         return f"D {line.speaker or '?'}" if with_speaker else "D"
 
-    for start in starts:
-        chunk = range(start, min(len(lines), start + AI_LINES_PER_CALL))
-        context = "\n".join(f"({label(x, True)}) {x.text[:200]}" for x in result[max(0, start - 6) : start])
-        body = "\n".join(f"[{i}] ({label(lines[i])}) {lines[i].text[:600]}" for i in chunk)
-        prompt = (
-            f"KNOWN CHARACTERS: {', '.join(names) or 'none yet'}\n"
-            + (f"JUST BEFORE (context only):\n{context}\n" if context else "")
-            + f"LINES TO DIRECT:\n{body}"
-        )
-        try:
-            directed = _parse_direction(await call_text_brain(_DIRECTOR_PROMPT, prompt, ai))
-        except ValueError as exc:  # unreadable reply (JSONDecodeError included): keep going
-            problems.append(str(exc))
-            continue
-        except Exception as exc:  # quota or connection: later sections would fail too
-            problems.append(str(exc) or type(exc).__name__)
-            break
-        for i in chunk:
-            if i in directed and result[i].source != "user":
-                result[i] = _apply_direction(result[i], directed[i])
-                speaker = result[i].speaker
-                if speaker and speaker != NARRATOR and speaker not in names:
-                    names.append(speaker)
-        done += 1
-
-    if problems and done == 0:
-        raise RuntimeError(problems[0])
-    note = (
-        f"AI directed {done} of {len(starts)} sections; the rest use built-in detection ({problems[0]})"
-        if problems else ""
+    before = lines[max(0, chunk[0] - 6) : chunk[0]] if with_context else []
+    context = "\n".join(f"({label(x, True)}) {x.text[:200]}" for x in before)
+    body = "\n".join(f"[{i}] ({label(lines[i])}) {lines[i].text[:600]}" for i in chunk)
+    prompt = (
+        f"KNOWN CHARACTERS: {', '.join(names) or 'none yet'}\n"
+        + (f"JUST BEFORE (context only):\n{context}\n" if context else "")
+        + f"LINES TO DIRECT:\n{body}"
     )
-    return result, note
+    try:
+        directed = _parse_direction(await call_text_brain(_DIRECTOR_PROMPT, prompt, ai))
+    except _QuotaExceededError as exc:
+        raise DirectionProblem("fatal" if exc.retry_after is None else "busy", str(exc), exc.retry_after)
+    except (_ProviderBusyError, httpx.TransportError) as exc:
+        raise DirectionProblem("busy", str(exc) or "The AI took too long to answer.")
+    except _BlockedReplyError as exc:
+        raise DirectionProblem("blocked", str(exc))
+    except (json.JSONDecodeError, UnreadableReply) as exc:
+        raise DirectionProblem("blocked", f"The AI's answer could not be read ({exc}).")
+    except Exception as exc:
+        raise DirectionProblem("fatal", str(exc) or type(exc).__name__)
+
+    result = list(lines)
+    for i in chunk:
+        if i in directed and result[i].source != "user":
+            result[i] = _apply_direction(result[i], directed[i])
+    return result

@@ -326,6 +326,9 @@ class BuildScriptRequest(BaseModel):
     source_preference: Optional[VoiceSource] = None
     previous: list[ScriptLine] = Field(default_factory=list)
     use_ai: bool = False
+    # Direct only these lines (one section); empty means from the start
+    direct_ids: Optional[list[str]] = None
+    direct_context: bool = True
     known_characters: list[str] = Field(default_factory=list)
     ai: AISettings = Field(default_factory=AISettings)
 
@@ -334,7 +337,10 @@ class BuildScriptResponse(BaseModel):
     lines: list[ScriptLine] = Field(default_factory=list)
     characters: list[DetectedCharacter] = Field(default_factory=list)
     used_brain: str = "Built-in"
-    note: str = ""
+    # Why AI direction of this section failed, if it did
+    problem: Literal["", "busy", "blocked", "fatal"] = ""
+    problem_reason: str = ""
+    retry_after: Optional[float] = None
 
 
 class NarrationRequest(BaseModel):

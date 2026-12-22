@@ -4,7 +4,7 @@ export const panelClass = "flex flex-col gap-2.5 max-h-[296px] overflow-y-auto p
 export const fieldClass =
   "h-7 px-2 rounded-lg bg-[#0E0E10] border border-zinc-700/80 text-[11px] text-zinc-200 placeholder:text-zinc-500 focus:outline-none focus:border-amber-500";
 export const smallButtonClass =
-  "h-7 px-2.5 rounded-lg border border-zinc-700/80 bg-zinc-800/80 hover:bg-zinc-700 text-[11px] font-medium text-zinc-200 inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed";
+  "whitespace-nowrap h-7 px-2.5 rounded-lg border border-zinc-700/80 bg-zinc-800/80 hover:bg-zinc-700 text-[11px] font-medium text-zinc-200 inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed";
 
 export function Chip({ on, title, onClick, children }: {
   on: boolean;

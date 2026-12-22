@@ -15,6 +15,7 @@ import pytest
 from fastapi.testclient import TestClient
 from PIL import Image
 
+from backend import main
 from backend.main import app
 from backend.models import (
     AISettings, CaptionSettings, CharacterProfile, MediaTimelineItem, MusicSettings, MusicTrack,
@@ -93,9 +94,60 @@ def test_ai_direction_respects_user_lines(monkeypatch):
         return '{"ok": 1}'
 
     monkeypatch.setattr("backend.services.ai_providers.call_text_brain", brain)
-    directed, note = asyncio.run(direct_script(lines, AISettings(), []))
+    directed = asyncio.run(direct_script(lines, AISettings(), []))
     assert (directed[0].speaker, directed[0].emotion, directed[0].source) == ("Mina", "tender", "ai")
-    assert directed[1].emotion == "happy" and note == ""
+    assert directed[1].emotion == "happy"
+
+
+def _gemini(monkeypatch, *replies: httpx.Response) -> list[dict]:
+    """Answer Gemini text requests with canned replies and record what was asked."""
+    from backend.services import ai_providers
+
+    sent, queue = [], list(replies)
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        sent.append(json.loads(request.content))
+        return queue.pop(0)
+
+    real = httpx.AsyncClient
+    monkeypatch.setattr(ai_providers.httpx, "AsyncClient",
+                        lambda **kw: real(transport=httpx.MockTransport(handle), **kw))
+    return sent
+
+
+GEMINI = AISettings(text_provider="gemini", text_model="gemini-3.5-flash-lite", text_api_key="test")
+
+
+@pytest.mark.parametrize("reply, kind, wait", [
+    (httpx.Response(200, json={"promptFeedback": {"blockReason": "PROHIBITED_CONTENT"}}), "blocked", None),
+    (httpx.Response(200, json={"candidates": [{"finishReason": "SAFETY"}]}), "blocked", None),
+    (httpx.Response(429, text='{"retryDelay": "17s"}'), "busy", 18.0),
+    (httpx.Response(429, text='{"quotaId": "RequestsPerDay", "retryDelay": "17s"}'), "fatal", None),
+    (httpx.Response(503, text="overloaded"), "busy", None),
+    (httpx.Response(403, text="bad key"), "fatal", None),
+])
+def test_ai_direction_says_what_went_wrong(monkeypatch, reply, kind, wait):
+    _gemini(monkeypatch, reply)
+    with pytest.raises(script_mod.DirectionProblem) as caught:
+        asyncio.run(direct_script(build_script(PROSE), GEMINI, []))
+    assert (caught.value.kind, caught.value.retry_after) == (kind, wait)
+    if "PROHIBITED" in reply.text:
+        assert "PROHIBITED_CONTENT" in str(caught.value)
+
+
+def test_ai_direction_only_touches_the_requested_section(monkeypatch):
+    lines = build_script(PROSE)
+    reply = json.dumps({"lines": [{"i": i, "emotion": "tender", "intensity": 0.7} for i in range(len(lines))]})
+    sent = _gemini(monkeypatch, httpx.Response(200, json={"candidates": [{"content": {"parts": [{"text": reply}]}}]}))
+    directed = asyncio.run(direct_script(lines, GEMINI, [], [lines[4].id, lines[5].id], with_context=False))
+    assert [x.source == "ai" for x in directed] == [i in (4, 5) for i in range(len(lines))]
+    assert lines[1].text not in sent[0]["contents"][0]["parts"][0]["text"]
+
+
+def test_unrevealed_speaker_label_is_not_read_aloud():
+    line = build_script("???: [Kyah! Subaru-sama, I am sorry!]")[0]
+    assert (line.kind, line.speaker) == ("dialogue", "???")
+    assert "?" not in _build_segments("???: [Kyah! Subaru-sama, I am sorry!]", settings=VoiceSettings())[0].tts_text
 
 
 def test_segments_use_emotion_strength_and_pronunciations():
@@ -331,6 +383,14 @@ def test_other_websites_cannot_read_settings():
     local = client.get("/api/health", headers={"Origin": "http://localhost:5173"})
     assert "access-control-allow-origin" not in evil.headers
     assert local.headers["access-control-allow-origin"] == "http://localhost:5173"
+
+
+def test_window_never_shows_an_outdated_page():
+    if not main.FRONTEND_DIST.exists():
+        pytest.skip("frontend not built")
+    client = TestClient(app)
+    for path in ("/", "/index.html"):
+        assert client.get(path).headers["cache-control"] == "no-cache"
 
 
 def test_narration_preview_job(monkeypatch, tmp_path):

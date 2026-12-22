@@ -14,7 +14,7 @@ from backend.models import (
 )
 from backend.services.narration import narration_manager
 from backend.services.novel_parser import detect_cast
-from backend.services.script import direct_script, resolve_script
+from backend.services.script import DirectionProblem, direct_script, resolve_script
 from backend.services.soundscape import BUILTIN_MUSIC, BUILTIN_SFX, resolve_sound
 from backend.services.tts import tts_provider
 
@@ -24,7 +24,7 @@ router = APIRouter(prefix="/narration", tags=["narration"])
 @router.post("/script", response_model=BuildScriptResponse)
 async def build(req: BuildScriptRequest) -> BuildScriptResponse:
     lines = resolve_script(req.text, req.previous)
-    brain, note = "Built-in", ""
+    brain, problem = "Built-in", {}
     if req.use_ai and lines:
         if not req.ai.enabled or req.ai.text_provider == "builtin":
             raise HTTPException(
@@ -32,9 +32,9 @@ async def build(req: BuildScriptRequest) -> BuildScriptResponse:
                 detail="Choose a Story Brain under AI Studio > AI Models first (Gemini, Ollama or an OpenAI-compatible model).",
             )
         try:
-            lines, note = await direct_script(lines, req.ai, req.known_characters)
-        except Exception as exc:
-            raise HTTPException(status_code=502, detail=f"AI direction failed: {exc}")
+            lines = await direct_script(lines, req.ai, req.known_characters, req.direct_ids, req.direct_context)
+        except DirectionProblem as exc:
+            problem = {"problem": exc.kind, "problem_reason": str(exc), "retry_after": exc.retry_after}
         brain = req.ai.text_model
     try:
         voices = await tts_provider.list_voices()
@@ -42,7 +42,7 @@ async def build(req: BuildScriptRequest) -> BuildScriptResponse:
         voices = []
     matching = [v for v in voices if v.source == req.source_preference]
     cast = detect_cast(lines, req.text, req.narrator_voice, matching or voices)
-    return BuildScriptResponse(lines=lines, characters=cast, used_brain=brain, note=note)
+    return BuildScriptResponse(lines=lines, characters=cast, used_brain=brain, **problem)
 
 
 @router.post("/line")

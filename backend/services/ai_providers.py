@@ -37,6 +37,16 @@ class _PollinationsCooldownError(RuntimeError):
 class _QuotaExceededError(RuntimeError):
     """Raised when an external AI provider hits its free daily or per-minute quota (HTTP 429)."""
 
+    retry_after: float | None = 30.0  # None once the daily allowance is gone
+
+
+class _ProviderBusyError(RuntimeError):
+    """The provider is overloaded or briefly down; the same request may work shortly."""
+
+
+class _BlockedReplyError(RuntimeError):
+    """The model answered with nothing, usually because its content filter stepped in."""
+
 
 def _sanitize_error_text(text: str) -> str:
     """Strip any ?key=... query parameter so API keys are never echoed in UI error banners."""
@@ -47,9 +57,17 @@ def _raise_friendly_http_error(res: httpx.Response, provider_label: str) -> None
     if res.status_code < 400:
         return
     if res.status_code == 429:
-        raise _QuotaExceededError(
+        error = _QuotaExceededError(
             f"{provider_label} free quota limit reached (HTTP 429). Wait a bit for quota reset or switch providers."
         )
+        hint = re.search(r'"retryDelay"\s*:\s*"(\d+(?:\.\d+)?)s"', res.text or "")
+        if "PerDay" in (res.text or ""):
+            error.retry_after = None
+        elif hint:
+            error.retry_after = float(hint.group(1)) + 1
+        raise error
+    if res.status_code in (500, 502, 503, 504):
+        raise _ProviderBusyError(f"{provider_label} is overloaded right now (HTTP {res.status_code}).")
     if res.status_code in (401, 403):
         raise RuntimeError(f"{provider_label} authentication failed (HTTP {res.status_code}). Check your API key/token.")
     snippet = _sanitize_error_text(res.text[:220]).strip()
@@ -509,10 +527,12 @@ async def call_text_brain(
         _raise_friendly_http_error(res, "Google Gemini")
         data = res.json()
         cands = data.get("candidates") or []
-        if not cands:
-            raise RuntimeError("Gemini returned no candidates.")
-        parts = (cands[0].get("content") or {}).get("parts") or []
-        return "".join(str(p.get("text") or "") for p in parts)
+        parts = ((cands[0].get("content") or {}).get("parts") or []) if cands else []
+        reply = "".join(str(p.get("text") or "") for p in parts)
+        if not reply.strip():
+            reason = (data.get("promptFeedback") or {}).get("blockReason") or (cands[0].get("finishReason") if cands else "")
+            raise _BlockedReplyError(f"Gemini gave no answer for this part{f' ({reason})' if reason else ''}.")
+        return reply
 
     if ai.text_provider == "openai_compat":
         url = (ai.text_base_url.strip() or "https://api.openai.com/v1").rstrip("/")

@@ -16,7 +16,8 @@ interface ScriptTabProps {
   audio: { id: string; state: "loading" | "playing" } | null;
   canRetake: (line: ScriptLine) => boolean;
   canSeek: boolean;
-  onDirect: () => void;
+  onDirect: (startOver: boolean) => void;
+  onStopDirecting: () => void;
   onChangeLine: (id: string, patch: Partial<ScriptLine>) => void;
   onResetLine: (id: string) => void;
   onPlayLine: (line: ScriptLine) => void;
@@ -33,6 +34,8 @@ export function ScriptTab(props: ScriptTabProps) {
     activeRef.current?.scrollIntoView({ block: "nearest" });
   }, [activeLineId]);
 
+  const started = lines.some((l) => l.source === "ai");
+  const left = lines.filter((l) => l.source === "auto").length;
   const shown = onlyDialogue ? lines.filter((l) => l.kind === "dialogue") : lines;
 
   return (
@@ -40,22 +43,25 @@ export function ScriptTab(props: ScriptTabProps) {
       <div className="flex items-center gap-2 shrink-0">
         <button
           type="button"
-          onClick={props.onDirect}
-          disabled={directing || lines.length === 0 || !props.aiReady}
+          onClick={() => (directing ? props.onStopDirecting() : props.onDirect(left === 0))}
+          disabled={!directing && (lines.length === 0 || !props.aiReady)}
           title={
             props.aiReady
               ? "Your Story Brain reads the chapter and sets who speaks, how, and with which sounds"
               : "Choose a Story Brain under AI Studio > AI Models to use this"
           }
-          className="h-8 px-3 rounded-lg bg-amber-500 hover:bg-amber-400 disabled:bg-zinc-800 disabled:text-zinc-500 text-[#0E0E10] text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:cursor-not-allowed"
+          className="shrink-0 whitespace-nowrap h-8 px-3 rounded-lg bg-amber-500 hover:bg-amber-400 disabled:bg-zinc-800 disabled:text-zinc-500 text-[#0E0E10] text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:cursor-not-allowed"
         >
-          {directing ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Sparkles className="w-3.5 h-3.5" />}
-          {directing ? "Directing..." : "Direct with AI"}
+          {directing ? <Square className="w-3 h-3 fill-current" /> : <Sparkles className="w-3.5 h-3.5" />}
+          {directing ? "Stop" : !started ? "Direct with AI" : left > 0 ? `Continue (${left} left)` : "Direct again"}
         </button>
-        <span className="flex-1 min-w-0 truncate text-[11px] text-zinc-500" title={props.note}>
-          {props.note || (lines.length ? `${lines.length} lines` : "")}
-        </span>
-        <label className="text-[11px] text-zinc-400 inline-flex items-center gap-1.5 cursor-pointer">
+        {started && left > 0 && !directing && props.aiReady && (
+          <button type="button" onClick={() => props.onDirect(true)} className={smallButtonClass}>
+            Start over
+          </button>
+        )}
+        <span className="flex-1" />
+        <label className="shrink-0 whitespace-nowrap text-[11px] text-zinc-400 inline-flex items-center gap-1.5 cursor-pointer">
           <input
             type="checkbox"
             checked={onlyDialogue}
@@ -65,6 +71,13 @@ export function ScriptTab(props: ScriptTabProps) {
           Dialogue only
         </label>
       </div>
+
+      {props.note && (
+        <p role="status" className="shrink-0 text-[11px] leading-snug text-zinc-400 inline-flex items-start gap-1.5">
+          {directing && <Loader2 className="w-3 h-3 mt-0.5 animate-spin text-amber-400 shrink-0" />}
+          {props.note}
+        </p>
+      )}
 
       <div className="flex-1 min-h-0 overflow-y-auto rounded-xl border border-zinc-800/90 bg-[#121215] p-1.5 space-y-1">
         {shown.length === 0 && (

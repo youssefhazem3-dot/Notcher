@@ -158,7 +158,9 @@ export interface BuildScriptResponse {
   lines: ScriptLine[];
   characters: DetectedCharacter[];
   used_brain: string;
-  note: string;
+  problem: "" | "busy" | "blocked" | "fatal";
+  problem_reason: string;
+  retry_after?: number | null;
 }
 
 export interface SystemHealth {

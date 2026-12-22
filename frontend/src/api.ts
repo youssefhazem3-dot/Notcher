@@ -76,6 +76,8 @@ export const api = {
     source_preference: VoiceSource;
     previous: ScriptLine[];
     use_ai?: boolean;
+    direct_ids?: string[];
+    direct_context?: boolean;
     known_characters?: string[];
     ai?: AISettings;
   }) => post<BuildScriptResponse>("/api/narration/script", payload),

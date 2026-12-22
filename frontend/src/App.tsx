@@ -564,28 +564,103 @@ export default function App() {
     setAutoCast((prev) => extendAutoCast(prev, characters, voices, voiceSettings.voice));
   }, [characters, voices, voiceSettings.voice]);
 
-  const handleDirectScript = async () => {
+  const directRunRef = useRef(0);
+  const stopDirecting = () => {
+    directRunRef.current += 1;
+    setDirecting(false);
+    setScriptNote("Stopped. Finished lines are kept.");
+  };
+
+  /** Directs line by line in small sections, keeping each one as soon as it is done. */
+  const handleDirectScript = async (startOver: boolean) => {
+    const run = ++directRunRef.current;
+    const stopped = () => run !== directRunRef.current;
+    const waiting = chapterRef.current.script.filter((l) => l.source === "auto" || (startOver && l.source === "ai"));
+    if (waiting.length === 0) return;
+    const total = waiting.length;
+    const queue: { ids: string[]; context: boolean }[] = [];
+    for (let i = 0; i < total; i += 45) queue.push({ ids: waiting.slice(i, i + 45).map((l) => l.id), context: true });
+
     setToastError(null);
     setDirecting(true);
+    let handled = 0;
+    let skipped = 0;
+    let busyTries = 0;
+    let reason = "";
+    let ended = "";
     try {
-      const res = await api.buildScript({
-        text: chapterText,
-        narrator_voice: voiceSettings.voice,
-        source_preference: voiceSourceOf(voiceSettings.voice),
-        previous: chapterRef.current.script,
-        use_ai: true,
-        known_characters: profiles.map((p) => p.name),
-        ai: aiSettings,
-      });
-      setScript((prev) =>
-        res.lines.map((l) => prev.find((x) => x.id === l.id && x.text === l.text && x.source === "user") ?? l)
+      while (queue.length > 0) {
+        const part = queue[0];
+        setScriptNote(`Directing line ${handled + 1} of ${total}...`);
+        const res = await api.buildScript({
+          text: chapterText,
+          narrator_voice: voiceSettings.voice,
+          source_preference: voiceSourceOf(voiceSettings.voice),
+          previous: chapterRef.current.script,
+          use_ai: true,
+          direct_ids: part.ids,
+          direct_context: part.context,
+          known_characters: profiles.map((p) => p.name),
+          ai: aiSettings,
+        });
+        if (stopped()) return;
+        if (chapterRef.current.text !== chapterText) {
+          ended = "Stopped because the chapter text changed.";
+          break;
+        }
+        if (res.problem) reason = res.problem_reason;
+
+        if (res.problem === "busy") {
+          busyTries += 1;
+          if (busyTries > 5) {
+            ended = `Paused at line ${handled + 1} of ${total}: ${reason}`;
+            break;
+          }
+          for (let left = Math.ceil(res.retry_after ?? 10 * busyTries); left > 0; left--) {
+            setScriptNote(`The AI is busy. Line ${handled + 1} of ${total} continues in ${left}s...`);
+            await sleep(1000);
+            if (stopped()) return;
+          }
+          continue;
+        }
+        if (res.problem === "fatal") {
+          ended = `Stopped at line ${handled + 1} of ${total}: ${reason}`;
+          break;
+        }
+        queue.shift();
+        busyTries = 0;
+        if (res.problem === "blocked" && part.ids.length > 6) {
+          // Narrow it down, so one refused sentence does not cost the whole section
+          const half = Math.ceil(part.ids.length / 2);
+          queue.unshift({ ids: part.ids.slice(0, half), context: false }, { ids: part.ids.slice(half), context: false });
+          continue;
+        }
+        handled += part.ids.length;
+        if (res.problem === "blocked") {
+          skipped += part.ids.length;
+          continue;
+        }
+        const directed = new Map(res.lines.filter((l) => part.ids.includes(l.id)).map((l) => [l.id, l]));
+        skipped += [...directed.values()].filter((l) => l.source === "auto").length;
+        setScript((prev) =>
+          prev.map((l) => {
+            const next = directed.get(l.id);
+            return next && next.text === l.text && l.source !== "user" ? { ...next, take: l.take } : l;
+          })
+        );
+        setCharacters(res.characters);
+        await sleep(0); // let the edit land before it is sent back as "previous"
+      }
+      setScriptNote(
+        ended ||
+          (skipped
+            ? `Done. The AI skipped ${skipped} of ${total} lines, which keep the built-in detection. ${reason}`
+            : `Directed by ${aiSettings.text_model}`)
       );
-      setCharacters(res.characters);
-      setScriptNote(res.note || `Directed by ${res.used_brain}`);
     } catch (err) {
-      setToastError(message(err, "AI direction failed"));
+      if (!stopped()) setScriptNote(`Stopped at line ${handled + 1} of ${total}: ${message(err, "AI direction failed")}`);
     } finally {
-      setDirecting(false);
+      if (!stopped()) setDirecting(false);
     }
   };
 
@@ -1178,6 +1253,7 @@ export default function App() {
                   canRetake={(line) => isExpressiveVoice(voiceForLine(line))}
                   canSeek={narrationDone && !narrationStale}
                   onDirect={handleDirectScript}
+                  onStopDirecting={stopDirecting}
                   onChangeLine={updateLine}
                   onResetLine={resetLine}
                   onPlayLine={(line) =>

@@ -208,6 +208,8 @@ def parse_speaker_prefix(paragraph: str) -> tuple[Optional[str], str, str]:
       'Meili: […Ah, my apo~logies.]' -> ('Meili', 'Meili:', '[…Ah, my apo~logies.]')
     Returns (speaker_name_or_None, display_prefix, body_text).
     """
+    if hidden := re.match(r"([?？]{2,6})\s*([:：])\s*(\S.*)$", paragraph, re.DOTALL):
+        return "???", f"{hidden.group(1)}{hidden.group(2)}", hidden.group(3).strip()
     m = _SPEAKER_RE.match(paragraph)
     if not m:
         return None, "", paragraph
