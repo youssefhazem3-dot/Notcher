@@ -27,6 +27,14 @@
 
 ## Features
 
+- **Novels as Projects:** Each novel is saved automatically with its chapters, characters, pictures and settings in `projects/`. Import a whole `.epub` or `.txt` book and it is split into chapters. Deleted novels move to `projects/.trash`.
+- **Who Speaks, and How:** The Script tab finds the speaker and emotion of every line in ordinary prose (English and Arabic) and in `Name:` style novels. Change any line's speaker, emotion, strength, pause or sound effect, or let your AI text model direct the whole chapter.
+- **Consistent Cast:** Automatic voices stay the same across chapters. Each character can have a written look, a reference picture and a caption color, and pronunciations are remembered per novel.
+- **Expressive Voices (optional):** Google Gemini TTS with your own API key, or a [Chatterbox](https://github.com/resemble-ai/chatterbox) server you run yourself (default ports 8004 or 4123).
+- **Full Narration Preview:** Hear the chapter with its pictures and captions in sync before rendering. Finished lines are cached, so changing one line only re-records that line.
+- **Pictures Timed to the Reading:** AI scenes change exactly when their paragraphs are read.
+- **Music & Effects:** Built-in or your own tracks, matched to the story's mood, lowered under speech, with loudness evened out to about -16 LUFS.
+- **Render Queue:** Render several chapters into one folder, one after another.
 - **Reddit-Style Intro Title Card:** Add an optional chapter title to show a crisp Reddit-style story card at the start while the narrator reads the title, pauses cleanly, and then begins the chapter (auto-supports LTR & Arabic/RTL titles).
 - **Natural Paragraph Pauses & Exact Novel Punctuation:** Blank-line gaps between paragraphs automatically trigger clean narrator pauses (clearing captions while paused), and word timings align back onto your exact pasted text so colons, brackets, quotes, dashes, commas, and periods appear verbatim.
 - **Online & Local (Offline) Voices:** Switch freely in the Voice tab between **49 Online Edge TTS voices** (19 languages) and **18 Local Offline neural voices** powered by **Kokoro-82M** (English, Spanish, French, Italian, Portuguese, Hindi) + **Piper** (Arabic) — zero internet required in Local mode, with speed (`0.75x–1.50x`) and pitch (`-15Hz` to `+15Hz`) support on both.
@@ -99,6 +107,8 @@ All 3 presets render live in the preview canvas and burn identically via `.ass` 
 **Customization Controls:**
 - **7 Bundled Fonts:** `Montserrat ExtraBold`, `Poppins`, `Bebas Neue`, `Playfair Display`, `Cinzel`, `Inter`, and `Cairo` (Arabic & Modern)
 - **Colors:** Custom Highlight Color + Base Text Color swatches & hex pickers
+- **Motion & Emotion:** Fade, pop, slide, bounce or word-by-word entrances, a color per speaker, and larger shouts or smaller whispers
+- **Reuse & Files:** Save your own caption styles, and export `.srt` and `.vtt` files with or without captions in the picture
 - **Layout:** Words/Chunk stepper, Font Size (`55%–175%`), Vertical Position slider, `Aa`/`AA` Uppercase toggle, Subtle Text Backdrop switch, and Outline Stroke thickness
 
 ---
@@ -135,12 +145,18 @@ Notcher/
 ├── backend/
 │   ├── main.py                    # FastAPI app, WebSocket lifecycle watchdog, clean Edge --app launcher
 │   ├── models.py                  # Pydantic schemas
-│   ├── routers/                   # REST + SSE endpoints (system, voices, media, render)
+│   ├── routers/                   # REST + SSE endpoints (system, voices, media, render, narration, projects, ai)
 │   └── services/
 │       ├── ffmpeg_locator.py      # Locates ffmpeg/ffprobe + probes h264_qsv vs libx264
 │       ├── video_probe.py         # Resolution, rotation, aspect ratio & target dimension math
 │       ├── language.py            # Offline Unicode script & RTL language detection
-│       ├── tts.py                 # Modular TTSProvider + EdgeTTSProvider (chunking, retry, sync)
+│       ├── script.py              # Speaker + emotion detection, AI direction, how each emotion is voiced
+│       ├── tts.py                 # Edge TTS + per-line routing between voice engines (chunking, retry, cache, sync)
+│       ├── expressive_tts.py      # Gemini TTS + Chatterbox, and word timing from audio
+│       ├── narration.py           # Full-chapter narration previews
+│       ├── soundscape.py          # Built-in sounds, mood matching, ducking and loudness
+│       ├── projects.py            # Saved novels
+│       ├── book_import.py         # EPUB / TXT chapters
 │       ├── captions.py            # Word batching + RTL-safe ASS subtitle generator
 │       ├── renderer.py            # FFmpeg pipeline (loop, mute, cover-crop, ASS burn, SSE progress)
 │       └── native_dialogs.py      # Native Windows Open/Save dialogs (tkinter + WinForms fallback)
@@ -149,7 +165,7 @@ Notcher/
 │       ├── App.tsx
 │       ├── api.ts
 │       ├── language.ts
-│       └── components/            # TopBar, ChapterEditor, VoiceTab, CaptionsTab, BackgroundTab, PreviewStage, ExportDock
+│       └── components/            # TopBar, ProjectMenu, ChapterEditor, one file per tab, PreviewStage, ExportDock
 └── tests/                         # Automated pytest suite (video probing, captions/RTL, E2E render)
 ```
 

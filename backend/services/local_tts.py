@@ -95,6 +95,8 @@ def _encode_wav_to_audio(
     sample_rate: int,
     out_format: str = "mp3",
     out_path: Optional[Path] = None,
+    volume: int = 0,
+    tempo: float = 1.0,
 ) -> bytes:
     """Encode raw WAV bytes via FFmpeg, applying natural pitch shift if pitch != 0."""
     af_parts: list[str] = []
@@ -104,6 +106,11 @@ def _encode_wav_to_audio(
         new_rate = max(8000, int(round(sample_rate * factor)))
         inv_tempo = max(0.5, min(2.0, 1.0 / factor))
         af_parts.append(f"asetrate={new_rate},aresample={sample_rate},atempo={inv_tempo:.5f}")
+
+    if abs(tempo - 1.0) > 0.005:
+        af_parts.append(f"atempo={max(0.5, min(2.0, tempo)):.4f}")
+    if volume:
+        af_parts.append(f"volume={1.0 + volume / 100.0:.3f},alimiter=limit=0.95:level=disabled")
 
     cmd = [ffmpeg, "-y", "-hide_banner", "-loglevel", "error", "-f", "wav", "-i", "pipe:0"]
     if af_parts:
@@ -309,12 +316,12 @@ class LocalTTSProvider:
         cancel_event: Optional[asyncio.Event] = None,
     ):
         """Synthesize one segment locally (Kokoro/Piper) to 24kHz MP3 with per-segment voice/speed/pitch."""
-        from backend.services.novel_parser import normalize_novel_text_for_tts
+        from backend.services.expressive_tts import time_words_from_audio
+        from backend.services.novel_parser import prepare_speech_text
         from backend.services.tts import (
             WordTiming,
             _has_speakable_text,
             _stretch_tilde_words_in_mp3,
-            interpolate_sentence_words,
             prepend_silent_prefix,
         )
 
@@ -332,7 +339,7 @@ class LocalTTSProvider:
                     return [], 0.0
                 samples, sr = self._synth_text_samples(speak, settings)
                 wav_bytes = _float32_to_wav_bytes(samples, sr)
-                _encode_wav_to_audio(ffmpeg, wav_bytes, settings.pitch, sr, out_format="mp3", out_path=out_mp3)
+                _encode_wav_to_audio(ffmpeg, wav_bytes, settings.pitch, sr, out_format="mp3", out_path=out_mp3, volume=settings.volume)
                 dur = probe_audio_duration(str(out_mp3)) or (len(samples) / float(sr))
                 return [], dur
 
@@ -349,7 +356,7 @@ class LocalTTSProvider:
             for s_idx, sent in enumerate(sentences):
                 if cancel_event and cancel_event.is_set():
                     raise asyncio.CancelledError("Render cancelled.")
-                speak_sent = normalize_novel_text_for_tts(sent, enabled=settings.normalize_novel_text)
+                speak_sent = prepare_speech_text(sent, settings)
                 if not _has_speakable_text(speak_sent):
                     continue
                 samples, sr = self._synth_text_samples(speak_sent, settings)
@@ -358,7 +365,7 @@ class LocalTTSProvider:
                     continue
 
                 # Align timings back onto exact verbatim sentence text
-                sent_words = interpolate_sentence_words(sent, cursor, dur)
+                sent_words = time_words_from_audio(sent, samples, sr, offset=cursor)
                 for w in sent_words:
                     seg_words.append(
                         WordTiming(
@@ -381,7 +388,7 @@ class LocalTTSProvider:
 
             combined = np.concatenate(seg_audio)
             wav_bytes = _float32_to_wav_bytes(combined, sr)
-            _encode_wav_to_audio(ffmpeg, wav_bytes, settings.pitch, sr, out_format="mp3", out_path=out_mp3)
+            _encode_wav_to_audio(ffmpeg, wav_bytes, settings.pitch, sr, out_format="mp3", out_path=out_mp3, volume=settings.volume)
             actual_dur = probe_audio_duration(str(out_mp3)) or cursor
 
             # Rescale word timings softly if MP3 encoder padding shifted total length slightly

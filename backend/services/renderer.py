@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Optional
 
 from backend.models import RenderRequest, RenderStatus
-from backend.services.captions import write_ass_file
+from backend.services.captions import write_ass_file, write_subtitle_files
 from backend.services.ffmpeg_locator import (
     FONTS_DIR,
     build_h264_codec_args,
@@ -18,6 +18,7 @@ from backend.services.ffmpeg_locator import (
     run_ffmpeg_with_progress,
 )
 from backend.services.media_timeline import build_timeline_video, resolve_timeline
+from backend.services.soundscape import mix_soundtrack
 from backend.services.title_card import render_reddit_title_card
 from backend.services.tts import tts_provider
 from backend.services.video_probe import compute_target_dimensions
@@ -45,6 +46,17 @@ class RenderJob:
 class RenderManager:
     def __init__(self) -> None:
         self.jobs: dict[str, RenderJob] = {}
+        self._turns: dict[int, asyncio.Lock] = {}
+
+    def _turn(self) -> asyncio.Lock:
+        """Renders take turns; two encodes at once are slower than one after the other."""
+        return self._turns.setdefault(id(asyncio.get_running_loop()), asyncio.Lock())
+
+    def list_statuses(self) -> list[RenderStatus]:
+        return [job.status for job in self.jobs.values()]
+
+    def clear_finished(self) -> None:
+        self.jobs = {k: j for k, j in self.jobs.items() if j.status.state not in ("done", "cancelled", "error")}
 
     def get_status(self, job_id: str) -> Optional[RenderStatus]:
         job = self.jobs.get(job_id)
@@ -71,17 +83,31 @@ class RenderManager:
 
     def start_job(self, req: RenderRequest) -> RenderStatus:
         job_id = uuid.uuid4().hex[:12]
+        if req.avoid_overwrite:
+            wanted = Path(req.output_path)
+            taken = {str(j.status.output_path).lower() for j in self.jobs.values()}
+            candidate, n = wanted, 2
+            while candidate.exists() or str(candidate).lower() in taken:
+                candidate, n = wanted.with_name(f"{wanted.stem} ({n}){wanted.suffix}"), n + 1
+            req = req.model_copy(update={"output_path": str(candidate)})
+        waiting = any(j.status.state not in ("done", "cancelled", "error") for j in self.jobs.values())
         status = RenderStatus(
             job_id=job_id,
+            title=req.title.strip() or Path(req.output_path).stem,
             state="queued",
-            stage_label="Preparing render...",
+            stage_label="Waiting for its turn..." if waiting else "Preparing render...",
             progress=0.0,
             output_path=req.output_path,
         )
         job = RenderJob(job_id=job_id, status=status)
         self.jobs[job_id] = job
-        job.task = asyncio.create_task(self._run_job(job, req))
+        job.task = asyncio.create_task(self._run_in_turn(job, req))
         return status
+
+    async def _run_in_turn(self, job: RenderJob, req: RenderRequest) -> None:
+        async with self._turn():
+            if not job.cancel_event.is_set():
+                await self._run_job(job, req)
 
     async def cancel_job(self, job_id: str) -> bool:
         job = self.jobs.get(job_id)
@@ -230,6 +256,7 @@ class RenderManager:
                 on_progress=on_tts_progress,
                 cancel_event=job.cancel_event,
                 on_status=on_tts_status,
+                script=req.script,
             )
 
             if job.cancel_event.is_set():
@@ -242,13 +269,19 @@ class RenderManager:
                 progress=32.0,
                 duration_seconds=synth.duration,
             )
-            timeline = await asyncio.to_thread(resolve_timeline, req, synth.duration)
+            soundtrack = await mix_soundtrack(
+                ffmpeg, synth, req.music, req.normalize_loudness, work_dir, job.cancel_event,
+                lambda proc: setattr(job, "active_proc", proc),
+            )
+            timeline = await asyncio.to_thread(
+                resolve_timeline, req, synth.duration, synth.paragraph_starts()
+            )
             video_info = timeline.primary_info
             target_w, target_h = compute_target_dimensions(video_info, req.output_quality, req.aspect_ratio)
             ass_path = work_dir / "captions.ass"
             await asyncio.to_thread(
                 write_ass_file,
-                synth.words,
+                synth.words if req.burn_captions else [],
                 video_info,
                 req.captions,
                 ass_path,
@@ -328,7 +361,7 @@ class RenderManager:
                 job=job,
                 ffmpeg=ffmpeg,
                 bg_video=bg_source,
-                narration_audio=synth.audio_path,
+                narration_audio=soundtrack,
                 ass_file=ass_path,
                 temp_mp4=temp_mp4,
                 total_duration=synth.duration,
@@ -355,7 +388,7 @@ class RenderManager:
                     job=job,
                     ffmpeg=ffmpeg,
                     bg_video=bg_source,
-                    narration_audio=synth.audio_path,
+                    narration_audio=soundtrack,
                     ass_file=ass_path,
                     temp_mp4=temp_mp4,
                     total_duration=synth.duration,
@@ -375,6 +408,8 @@ class RenderManager:
 
             output_path.parent.mkdir(parents=True, exist_ok=True)
             shutil.move(str(temp_mp4), str(output_path))
+            if req.export_subtitles:
+                await asyncio.to_thread(write_subtitle_files, synth.words, req.captions, output_path)
 
             self._emit(
                 job,

@@ -9,21 +9,21 @@ import shutil
 import tempfile
 import time
 from abc import ABC, abstractmethod
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Callable, Optional
 
 import edge_tts
 
-from backend.models import VoiceInfo, VoiceSettings
+from backend.models import ScriptLine, VoiceInfo, VoiceSettings
 from backend.services.ffmpeg_locator import SUBPROCESS_NO_WINDOW, find_ffmpeg
 from backend.services.novel_parser import normalize_chapter_text, split_into_paragraphs
+from backend.services.script import PARAGRAPH_PAUSE_SECONDS, SCENE_BREAK_PAUSE_SECONDS  # noqa: F401
 from backend.services.video_probe import probe_audio_duration
 
 
 TITLE_PAUSE_SECONDS = 0.75
-PARAGRAPH_PAUSE_SECONDS = 0.65
-SCENE_BREAK_PAUSE_SECONDS = 1.15
+INLINE_PAUSE_SECONDS = 0.12  # between a quote and its "she said"
 
 TTS_CACHE_DIR = Path(tempfile.gettempdir()) / "notcher_tts_cache"
 TTS_CACHE_MAX_AGE_SECONDS = 7 * 24 * 3600  # auto-prune segments older than 7 days
@@ -40,10 +40,14 @@ def _segment_cache_key(
     pitch: int,
     is_title: bool,
     normalize_novel_text: bool,
+    volume: int = 0,
+    style: str = "",
+    intensity: float = 0.0,
+    take: int = 0,
 ) -> str:
     payload = json.dumps(
         {
-            "v": 2,
+            "v": 3,
             "display_text": display_text,
             "tts_text": tts_text,
             "display_prefix": display_prefix,
@@ -52,6 +56,10 @@ def _segment_cache_key(
             "pitch": int(pitch),
             "is_title": bool(is_title),
             "norm": bool(normalize_novel_text),
+            "volume": int(volume),
+            "style": style,
+            "intensity": round(float(intensity), 2),
+            "take": int(take),
         },
         ensure_ascii=False,
         sort_keys=True,
@@ -198,6 +206,18 @@ class WordTiming:
     end: float
     paragraph_id: int = 0
     silent_label: bool = False
+    speaker: Optional[str] = None
+    emotion: str = "neutral"
+
+
+@dataclass
+class SegmentTiming:
+    line_id: str
+    paragraph_id: int
+    start: float
+    end: float
+    emotion: str = "neutral"
+    sfx: str = ""
 
 
 @dataclass
@@ -207,6 +227,13 @@ class SynthesisResult:
     words: list[WordTiming]
     title_duration: float = 0.0
     title_pause: float = 0.0
+    segments: list[SegmentTiming] = field(default_factory=list)
+
+    def paragraph_starts(self) -> dict[int, float]:
+        starts: dict[int, float] = {}
+        for seg in self.segments:
+            starts.setdefault(seg.paragraph_id, seg.start)
+        return starts
 
 
 @dataclass
@@ -221,6 +248,13 @@ class _TTSSegment:
     voice_id: str = ""
     speed: float = 1.0
     pitch: int = 0
+    volume: int = 0
+    line_id: str = ""
+    emotion: str = "neutral"
+    intensity: float = 0.0
+    style: str = ""
+    take: int = 0
+    sfx: str = ""
 
 
 def prepend_silent_prefix(
@@ -393,100 +427,117 @@ def _prepare_tts_input(text: str) -> str:
     return cleaned
 
 
+def resolve_voice(
+    line: ScriptLine, settings: VoiceSettings, auto_cast: dict[str, str]
+) -> str:
+    """A hand-picked voice wins, then auto-cast, then the narrator."""
+    if not line.speaker:
+        return settings.voice
+    key = line.speaker.strip().lower()
+    picked = {k.strip().lower(): v for k, v in settings.character_voices.items() if k.strip() and v}
+    return picked.get(key) or auto_cast.get(key) or settings.voice
+
+
+def segment_for_line(line: ScriptLine, voice_id: str, settings: VoiceSettings) -> _TTSSegment:
+    """Turn one script line into a synthesis request, performed the way its engine allows."""
+    from backend.services.expressive_tts import is_expressive_voice
+    from backend.services.novel_parser import parse_speaker_prefix, prepare_speech_text
+    from backend.services.script import acting_direction, line_prosody
+
+    prefix, body = "", line.text
+    if settings.skip_speaker_tags:
+        _, prefix, body = parse_speaker_prefix(line.text)
+
+    strength = settings.emotion_strength if settings.expressive_prosody else 0.0
+    segment = _TTSSegment(
+        text=body,
+        paragraph_id=line.paragraph,
+        pause_after=0.0,
+        display_prefix=prefix,
+        tts_text=prepare_speech_text(body, settings),
+        speaker=line.speaker,
+        voice_id=voice_id,
+        speed=settings.speed,
+        pitch=settings.pitch,
+        line_id=line.id,
+        emotion=line.emotion if strength > 0.05 else "neutral",
+        take=line.take,
+        sfx=line.sfx,
+    )
+    if is_expressive_voice(voice_id):
+        segment.style = acting_direction(line, strength)
+        segment.intensity = 0.0 if line.emotion == "neutral" else round(min(1.0, line.intensity * strength), 2)
+    else:
+        speed, pitch, volume = line_prosody(line.emotion, line.intensity, strength)
+        segment.speed = round(max(0.6, min(1.7, settings.speed + speed)), 2)
+        segment.pitch = max(-40, min(40, settings.pitch + pitch))
+        segment.volume = volume
+    return segment
+
+
 def _build_segments(
     text: str,
     title: str = "",
     max_chars: int = 1800,
     settings: Optional[VoiceSettings] = None,
     available_voices: Optional[list[VoiceInfo]] = None,
+    script: Optional[list[ScriptLine]] = None,
 ) -> list[_TTSSegment]:
-    from backend.services.novel_parser import (
-        analyze_chapter_characters,
-        normalize_novel_text_for_tts,
-        parse_novel_paragraph,
-    )
+    from backend.services.novel_parser import detect_cast, prepare_speech_text
+    from backend.services.script import resolve_script, speakable_paragraphs
 
     eff_settings = settings or VoiceSettings()
     segments: list[_TTSSegment] = []
     clean_title = " ".join((title or "").strip().split())
     if clean_title and _has_speakable_text(clean_title):
-        title_tts = normalize_novel_text_for_tts(clean_title, enabled=eff_settings.normalize_novel_text)
         segments.append(
             _TTSSegment(
                 text=clean_title,
                 paragraph_id=-1,
                 pause_after=TITLE_PAUSE_SECONDS,
                 is_title=True,
-                display_prefix="",
-                tts_text=title_tts or clean_title,
-                speaker=None,
+                tts_text=prepare_speech_text(clean_title, eff_settings) or clean_title,
                 voice_id=eff_settings.voice,
                 speed=eff_settings.speed,
                 pitch=eff_settings.pitch,
             )
         )
 
-    # Resolve automatic character voice map (explicit user overrides always win!)
-    auto_cast_map: dict[str, str] = {}
+    lines = resolve_script(text, script)
+    auto_cast: dict[str, str] = {}
     if eff_settings.auto_cast_voices and available_voices:
-        detected_chars, _, _ = analyze_chapter_characters(text, eff_settings.voice, available_voices)
-        for ch in detected_chars:
-            if ch.suggested_voice:
-                auto_cast_map[ch.name.lower()] = ch.suggested_voice
+        auto_cast = {
+            ch.name.lower(): ch.suggested_voice
+            for ch in detect_cast(lines, text, eff_settings.voice, available_voices)
+            if ch.suggested_voice
+        }
 
-    user_cast_map: dict[str, str] = {
-        k.strip().lower(): v for k, v in (eff_settings.character_voices or {}).items() if k.strip() and v
-    }
-
-    raw_paragraphs = split_into_paragraphs(text)
-    # Filter out pure decorative scene-break dividers (e.g. "△▼△▼△▼△", "***", "---", "※ ※ ※", "[……]")
-    # and convert them into a longer scene-break pause on the preceding paragraph!
-    speakable_paras: list[tuple[str, float]] = []
-    for para in raw_paragraphs:
-        if not _has_speakable_text(_prepare_tts_input(para)):
-            if speakable_paras:
-                prev_text, _ = speakable_paras[-1]
-                speakable_paras[-1] = (prev_text, SCENE_BREAK_PAUSE_SECONDS)
+    paragraph_pauses = [pause for _, pause in speakable_paragraphs(text)]
+    for idx, line in enumerate(lines):
+        base = segment_for_line(line, resolve_voice(line, eff_settings, auto_cast), eff_settings)
+        if not _has_speakable_text(base.tts_text):
             continue
-        speakable_paras.append((para, PARAGRAPH_PAUSE_SECONDS))
-
-    for p_idx, (para, para_pause) in enumerate(speakable_paras):
-        parsed = parse_novel_paragraph(para, eff_settings)
-        if not _has_speakable_text(parsed.tts_text):
-            continue
-
-        # Pick voice for this paragraph
-        resolved_voice = eff_settings.voice
-        if parsed.speaker:
-            skey = parsed.speaker.strip().lower()
-            if skey in user_cast_map:
-                resolved_voice = user_cast_map[skey]
-            elif skey in auto_cast_map:
-                resolved_voice = auto_cast_map[skey]
-
-        seg_speed = round(max(0.75, min(1.5, eff_settings.speed + parsed.speed_delta)), 2)
-        seg_pitch = int(max(-15, min(15, eff_settings.pitch + parsed.pitch_delta)))
-
-        sub_parts = _split_long_paragraph(parsed.display_body, max_chars=max_chars)
-        is_last_para = p_idx == len(speakable_paras) - 1
-        for s_idx, sub in enumerate(sub_parts):
-            sub_tts = normalize_novel_text_for_tts(sub, enabled=eff_settings.normalize_novel_text)
-            if not _has_speakable_text(sub_tts):
+        if idx == len(lines) - 1:
+            pause = 0.0
+        elif lines[idx + 1].paragraph != line.paragraph:
+            pause = paragraph_pauses[line.paragraph]
+        else:
+            pause = INLINE_PAUSE_SECONDS
+        if line.pause_after is not None:
+            pause = line.pause_after
+        parts = _split_long_paragraph(base.text, max_chars=max_chars)
+        for part_idx, part in enumerate(parts):
+            spoken = prepare_speech_text(part, eff_settings)
+            if not _has_speakable_text(spoken):
                 continue
-            is_last_sub = s_idx == len(sub_parts) - 1
-            pause = 0.0 if (not is_last_sub or is_last_para) else para_pause
             segments.append(
-                _TTSSegment(
-                    text=sub,
-                    paragraph_id=p_idx,
-                    pause_after=pause,
-                    is_title=False,
-                    display_prefix=parsed.display_prefix if s_idx == 0 else "",
-                    tts_text=sub_tts,
-                    speaker=parsed.speaker,
-                    voice_id=resolved_voice,
-                    speed=seg_speed,
-                    pitch=seg_pitch,
+                replace(
+                    base,
+                    text=part,
+                    tts_text=spoken,
+                    display_prefix=base.display_prefix if part_idx == 0 else "",
+                    sfx=base.sfx if part_idx == 0 else "",
+                    pause_after=round(pause, 2) if part_idx == len(parts) - 1 else 0.0,
                 )
             )
     return segments
@@ -870,18 +921,6 @@ class TTSProvider(ABC):
     async def synthesize_preview(self, text: str, settings: VoiceSettings) -> bytes:
         ...
 
-    @abstractmethod
-    async def synthesize_chapter(
-        self,
-        text: str,
-        settings: VoiceSettings,
-        work_dir: Path,
-        title: str = "",
-        on_progress: Optional[Callable[[int, int], None]] = None,
-        cancel_event: Optional[asyncio.Event] = None,
-    ) -> SynthesisResult:
-        ...
-
 
 class EdgeTTSProvider(TTSProvider):
     def __init__(self) -> None:
@@ -996,6 +1035,7 @@ class EdgeTTSProvider(TTSProvider):
                     voice=settings.voice,
                     rate=format_rate(settings.speed),
                     pitch=format_pitch(settings.pitch),
+                    volume=f"{settings.volume:+d}%",
                     boundary="WordBoundary",
                 )
                 word_events: list[WordTiming] = []
@@ -1078,50 +1118,6 @@ class EdgeTTSProvider(TTSProvider):
             return [], 0.0
         raise RuntimeError(f"Edge TTS connection failed: {last_err}")
 
-    async def synthesize_chapter(
-        self,
-        text: str,
-        settings: VoiceSettings,
-        work_dir: Path,
-        title: str = "",
-        on_progress: Optional[Callable[[int, int], None]] = None,
-        cancel_event: Optional[asyncio.Event] = None,
-    ) -> SynthesisResult:
-        segments = _build_segments(text, title=title, max_chars=1800)
-        if not segments:
-            raise ValueError("Chapter text has no speakable words.")
-
-        ffmpeg = find_ffmpeg()
-        if not ffmpeg:
-            raise RuntimeError("FFmpeg not found.")
-
-        # Gentle concurrency (2 at a time) avoids Edge TTS rate-limit drops on 100+ paragraph chapters
-        sem = asyncio.Semaphore(2)
-        completed_count = 0
-        total_segments = len(segments)
-        results: list[Optional[tuple[Path, list[WordTiming], float]]] = [None] * total_segments
-
-        async def run_one(idx: int, seg: _TTSSegment) -> None:
-            nonlocal completed_count
-            async with sem:
-                if cancel_event and cancel_event.is_set():
-                    raise asyncio.CancelledError("Render cancelled.")
-                out_mp3 = work_dir / f"seg_{idx:04d}.mp3"
-                words, dur = await self._synthesize_single_chunk(
-                    chunk_text=seg.text,
-                    settings=settings,
-                    out_mp3=out_mp3,
-                    paragraph_id=seg.paragraph_id,
-                    cancel_event=cancel_event,
-                )
-                results[idx] = (out_mp3, words, dur)
-                completed_count += 1
-                if on_progress:
-                    on_progress(completed_count, total_segments)
-
-        await asyncio.gather(*(run_one(i, seg) for i, seg in enumerate(segments)))
-        return await _assemble_narration_audio(ffmpeg, segments, results, work_dir)
-
 
 async def _assemble_narration_audio(
     ffmpeg: str,
@@ -1139,6 +1135,7 @@ async def _assemble_narration_audio(
 
     concat_files: list[Path] = []
     all_words: list[WordTiming] = []
+    timings: list[SegmentTiming] = []
     cumulative_offset = 0.0
     title_duration = 0.0
     title_pause = 0.0
@@ -1163,8 +1160,20 @@ async def _assemble_narration_audio(
                         end=w.end + cumulative_offset,
                         paragraph_id=seg.paragraph_id,
                         silent_label=w.silent_label,
+                        speaker=seg.speaker,
+                        emotion=seg.emotion,
                     )
                 )
+            timings.append(
+                SegmentTiming(
+                    line_id=seg.line_id,
+                    paragraph_id=seg.paragraph_id,
+                    start=round(cumulative_offset, 3),
+                    end=round(cumulative_offset + seg_dur, 3),
+                    emotion=seg.emotion,
+                    sfx=seg.sfx,
+                )
+            )
 
         cumulative_offset += seg_dur
 
@@ -1225,19 +1234,21 @@ async def _assemble_narration_audio(
         words=all_words,
         title_duration=title_duration,
         title_pause=title_pause,
+        segments=timings,
     )
 
 
 class HybridTTSProvider(TTSProvider):
-    """Routes seamlessly between Online (Edge TTS) and Local (Kokoro-82M + Piper) voices."""
+    """Routes each line to its engine: Edge TTS, local Kokoro/Piper, or an expressive voice."""
 
     def __init__(self, online: EdgeTTSProvider) -> None:
         self.online = online
 
     async def list_voices(self) -> list[VoiceInfo]:
+        from backend.services.expressive_tts import expressive_tts_provider
         from backend.services.local_tts import local_tts_provider
 
-        local_voices = local_tts_provider.list_voices()
+        local_voices = [*local_tts_provider.list_voices(), *await expressive_tts_provider.list_voices()]
         online_voices: list[VoiceInfo] = []
         try:
             online_voices = await asyncio.wait_for(self.online.list_voices(), timeout=6.0)
@@ -1250,11 +1261,86 @@ class HybridTTSProvider(TTSProvider):
         return [*online_voices, *local_voices]
 
     async def synthesize_preview(self, text: str, settings: VoiceSettings) -> bytes:
+        from backend.services.expressive_tts import is_expressive_voice
         from backend.services.local_tts import is_local_voice, local_tts_provider
 
+        if is_expressive_voice(settings.voice):
+            line = ScriptLine(id="preview", text=extract_preview_sentence(text))
+            return await self.synthesize_line(line, settings, settings.voice)
         if is_local_voice(settings.voice):
             return await local_tts_provider.synthesize_preview(text, settings)
         return await self.online.synthesize_preview(text, settings)
+
+    @staticmethod
+    def _cache_key(seg: _TTSSegment, settings: VoiceSettings) -> str:
+        return _segment_cache_key(
+            display_text=seg.text,
+            tts_text=seg.tts_text,
+            display_prefix=seg.display_prefix,
+            voice_id=seg.voice_id,
+            speed=seg.speed,
+            pitch=seg.pitch,
+            is_title=seg.is_title,
+            normalize_novel_text=settings.normalize_novel_text,
+            volume=seg.volume,
+            style=seg.style,
+            intensity=seg.intensity,
+            take=seg.take,
+        )
+
+    async def _speak_segment(
+        self,
+        seg: _TTSSegment,
+        settings: VoiceSettings,
+        out_mp3: Path,
+        cancel_event: Optional[asyncio.Event] = None,
+        on_wait: Optional[Callable[[], None]] = None,
+    ) -> tuple[list[WordTiming], float]:
+        from backend.services.expressive_tts import expressive_tts_provider, is_expressive_voice
+        from backend.services.local_tts import is_local_voice, local_tts_provider
+
+        seg_settings = settings.model_copy(
+            update={"voice": seg.voice_id, "speed": seg.speed, "pitch": seg.pitch, "volume": seg.volume}
+        )
+        shared = dict(
+            display_text=seg.text,
+            tts_text=seg.tts_text,
+            display_prefix=seg.display_prefix,
+            settings=seg_settings,
+            out_mp3=out_mp3,
+            paragraph_id=seg.paragraph_id,
+            is_title=seg.is_title,
+            cancel_event=cancel_event,
+        )
+        if is_expressive_voice(seg.voice_id):
+            return await expressive_tts_provider.synthesize_segment_mp3(
+                **shared, style=seg.style, intensity=seg.intensity, on_wait=on_wait
+            )
+        if is_local_voice(seg.voice_id):
+            return await local_tts_provider.synthesize_segment_mp3(**shared)
+        return await self.online._synthesize_single_chunk(
+            chunk_text=seg.text,
+            settings=seg_settings,
+            out_mp3=out_mp3,
+            paragraph_id=seg.paragraph_id,
+            cancel_event=cancel_event,
+            tts_text_override=seg.tts_text,
+            display_prefix=seg.display_prefix,
+            on_reconnect_wait=on_wait,
+        )
+
+    async def synthesize_line(self, line: ScriptLine, settings: VoiceSettings, voice_id: str) -> bytes:
+        """One line exactly as the full narration will read it, sharing its cache."""
+        seg = segment_for_line(line, voice_id or settings.voice, settings)
+        if not _has_speakable_text(seg.tts_text):
+            raise ValueError("This line has nothing to read aloud.")
+        with tempfile.TemporaryDirectory(prefix="notcher_line_") as td:
+            out = Path(td) / "line.mp3"
+            key = self._cache_key(seg, settings)
+            if _load_cached_segment(key, out, seg.paragraph_id) is None:
+                words, duration = await self._speak_segment(seg, settings, out)
+                _save_cached_segment(key, out, words, duration)
+            return out.read_bytes()
 
     async def synthesize_chapter(
         self,
@@ -1265,7 +1351,9 @@ class HybridTTSProvider(TTSProvider):
         on_progress: Optional[Callable[[int, int], None]] = None,
         cancel_event: Optional[asyncio.Event] = None,
         on_status: Optional[Callable[[str], None]] = None,
+        script: Optional[list[ScriptLine]] = None,
     ) -> SynthesisResult:
+        from backend.services.expressive_tts import is_expressive_voice
         from backend.services.local_tts import is_local_voice, local_tts_provider
 
         _prune_old_tts_cache()
@@ -1282,6 +1370,7 @@ class HybridTTSProvider(TTSProvider):
             max_chars=1800,
             settings=settings,
             available_voices=available_voices,
+            script=script,
         )
         if not segments:
             raise ValueError("Chapter text has no speakable words.")
@@ -1292,28 +1381,12 @@ class HybridTTSProvider(TTSProvider):
 
         total_segments = len(segments)
         results: list[Optional[tuple[Path, list[WordTiming], float]]] = [None] * total_segments
-        pending_indices: list[tuple[int, _TTSSegment, VoiceSettings, str]] = []
+        pending_indices: list[tuple[int, _TTSSegment, str]] = []
         completed_count = 0
 
         # 1) Fast-resume pass: immediately restore any segments already cached from an earlier run!
         for idx, seg in enumerate(segments):
-            seg_settings = settings.model_copy(
-                update={
-                    "voice": seg.voice_id or settings.voice,
-                    "speed": seg.speed,
-                    "pitch": seg.pitch,
-                }
-            )
-            cache_key = _segment_cache_key(
-                display_text=seg.text,
-                tts_text=seg.tts_text,
-                display_prefix=seg.display_prefix,
-                voice_id=seg_settings.voice,
-                speed=seg_settings.speed,
-                pitch=seg_settings.pitch,
-                is_title=seg.is_title,
-                normalize_novel_text=settings.normalize_novel_text,
-            )
+            cache_key = self._cache_key(seg, settings)
             out_mp3 = work_dir / f"seg_{idx:04d}.mp3"
             cached = _load_cached_segment(cache_key, out_mp3, paragraph_id=seg.paragraph_id)
             if cached is not None:
@@ -1321,7 +1394,7 @@ class HybridTTSProvider(TTSProvider):
                 results[idx] = (out_mp3, c_words, c_dur)
                 completed_count += 1
             else:
-                pending_indices.append((idx, seg, seg_settings, cache_key))
+                pending_indices.append((idx, seg, cache_key))
 
         if completed_count > 0:
             if on_progress:
@@ -1333,45 +1406,21 @@ class HybridTTSProvider(TTSProvider):
         online_sem = asyncio.Semaphore(2)
         local_lock = asyncio.Lock()
 
-        async def run_one(idx: int, seg: _TTSSegment, seg_settings: VoiceSettings, cache_key: str) -> None:
+        async def run_one(idx: int, seg: _TTSSegment, cache_key: str) -> None:
             nonlocal completed_count
             out_mp3 = work_dir / f"seg_{idx:04d}.mp3"
+            expressive = is_expressive_voice(seg.voice_id)
 
-            if is_local_voice(seg_settings.voice):
-                async with local_lock:
-                    if cancel_event and cancel_event.is_set():
-                        raise asyncio.CancelledError("Render cancelled.")
-                    words, dur = await local_tts_provider.synthesize_segment_mp3(
-                        display_text=seg.text,
-                        tts_text=seg.tts_text,
-                        display_prefix=seg.display_prefix,
-                        settings=seg_settings,
-                        out_mp3=out_mp3,
-                        paragraph_id=seg.paragraph_id,
-                        is_title=seg.is_title,
-                        cancel_event=cancel_event,
-                    )
-            else:
-                async with online_sem:
-                    if cancel_event and cancel_event.is_set():
-                        raise asyncio.CancelledError("Render cancelled.")
+            def notify_wait() -> None:
+                if on_status:
+                    reason = "Voice service is busy — waiting" if expressive else "Connection lost — waiting to reconnect"
+                    on_status(f"{reason} ({completed_count}/{total_segments} saved)...")
 
-                    def notify_wait() -> None:
-                        if on_status:
-                            on_status(
-                                f"Connection lost — waiting to reconnect ({completed_count}/{total_segments} saved)..."
-                            )
-
-                    words, dur = await self.online._synthesize_single_chunk(
-                        chunk_text=seg.text,
-                        settings=seg_settings,
-                        out_mp3=out_mp3,
-                        paragraph_id=seg.paragraph_id,
-                        cancel_event=cancel_event,
-                        tts_text_override=seg.tts_text,
-                        display_prefix=seg.display_prefix,
-                        on_reconnect_wait=notify_wait,
-                    )
+            one_at_a_time = is_local_voice(seg.voice_id) or seg.voice_id.startswith("chatterbox:")
+            async with local_lock if one_at_a_time else online_sem:
+                if cancel_event and cancel_event.is_set():
+                    raise asyncio.CancelledError("Render cancelled.")
+                words, dur = await self._speak_segment(seg, settings, out_mp3, cancel_event, notify_wait)
 
             if dur > 0 and out_mp3.exists() and out_mp3.stat().st_size > 0:
                 _save_cached_segment(cache_key, out_mp3, words, dur)
@@ -1382,22 +1431,23 @@ class HybridTTSProvider(TTSProvider):
                 on_progress(completed_count, total_segments)
 
         if pending_indices:
+            tasks = [asyncio.create_task(run_one(*item)) for item in pending_indices]
             try:
-                await asyncio.gather(
-                    *(
-                        run_one(idx, seg, seg_settings, cache_key)
-                        for idx, seg, seg_settings, cache_key in pending_indices
-                    )
-                )
+                await asyncio.gather(*tasks)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
                 if completed_count > 0:
                     raise RuntimeError(
                         f"Narration interrupted at {completed_count}/{total_segments} ({exc}). "
-                        f"All {completed_count} finished parts are saved — click Render Full Video once back online to continue."
+                        f"All {completed_count} finished parts are saved — try again to continue from there."
                     ) from exc
                 raise
+            finally:
+                # One failed line must not leave the others talking to the voice service
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
 
         return await _assemble_narration_audio(ffmpeg, segments, results, work_dir)
 

@@ -18,7 +18,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
-from backend.routers import ai, media, render, system, voices
+from backend.routers import ai, media, narration, projects, render, system, voices
 from backend.services.ffmpeg_locator import FONTS_DIR, PROJECT_ROOT
 from backend.services.renderer import render_manager
 
@@ -28,7 +28,8 @@ app = FastAPI(title="Notcher", version="1.0.0")
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    # Only this machine: the API can read files and holds the user's API keys
+    allow_origin_regex=r"https?://(localhost|127\.0\.0\.1)(:\d+)?",
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -39,6 +40,8 @@ app.include_router(voices.router, prefix="/api")
 app.include_router(media.router, prefix="/api")
 app.include_router(render.router, prefix="/api")
 app.include_router(ai.router, prefix="/api")
+app.include_router(narration.router, prefix="/api")
+app.include_router(projects.router, prefix="/api")
 
 if FONTS_DIR.exists():
     app.mount("/assets/fonts", StaticFiles(directory=str(FONTS_DIR)), name="fonts")

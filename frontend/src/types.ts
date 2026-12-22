@@ -31,7 +31,135 @@ export interface EncoderInfo {
   hardware: boolean;
 }
 
-export type VoiceSource = "online" | "local";
+export type VoiceSource = "online" | "local" | "expressive";
+export type CaptionAnimation = "none" | "fade" | "pop" | "slide_up" | "bounce" | "reveal";
+export type MusicMood = "any" | "calm" | "happy" | "sad" | "tense" | "action" | "mystery";
+export type LineEmotion =
+  | "neutral" | "happy" | "excited" | "tender" | "teasing" | "sarcastic" | "serious" | "questioning"
+  | "sad" | "somber" | "fearful" | "angry" | "shouting" | "whispering";
+
+export interface ScriptLine {
+  id: string;
+  paragraph: number;
+  text: string;
+  kind: "narration" | "dialogue";
+  speaker?: string | null;
+  emotion: LineEmotion;
+  intensity: number;
+  style: string;
+  pause_after?: number | null;
+  sfx: string;
+  take: number;
+  source: "auto" | "ai" | "user";
+}
+
+export interface CharacterProfile {
+  name: string;
+  gender: "male" | "female" | "unknown";
+  look: string;
+  color: string;
+  reference_image?: string | null;
+}
+
+export interface MusicTrack {
+  path: string;
+  label: string;
+  mood: MusicMood;
+}
+
+export interface MusicSettings {
+  enabled: boolean;
+  tracks: MusicTrack[];
+  volume: number;
+  ducking: boolean;
+  match_mood: boolean;
+  sfx_enabled: boolean;
+  sfx_volume: number;
+}
+
+export interface NarrationWord {
+  text: string;
+  start: number;
+  end: number;
+  paragraph: number;
+  silent: boolean;
+  speaker?: string | null;
+  emotion: string;
+}
+
+export interface NarrationStatus {
+  job_id: string;
+  state: "working" | "done" | "cancelled" | "error";
+  stage_label: string;
+  progress: number;
+  error?: string | null;
+  audio_path?: string | null;
+  duration: number;
+  title_duration: number;
+  words: NarrationWord[];
+  lines: { line_id: string; paragraph: number; start: number; end: number }[];
+}
+
+export interface TTSEngineSettings {
+  gemini_api_key: string;
+  gemini_model: string;
+  chatterbox_url: string;
+}
+
+export interface CaptionPresetEntry {
+  name: string;
+  settings: CaptionSettings;
+}
+
+export interface ExportOptions {
+  burn_captions: boolean;
+  export_subtitles: boolean;
+  normalize_loudness: boolean;
+}
+
+export interface Chapter {
+  id: string;
+  title: string;
+  text: string;
+  script: ScriptLine[];
+  scenes: ScenePlanItem[];
+  media_items: MediaTimelineItem[];
+}
+
+export interface ProjectData {
+  chapters: Chapter[];
+  current_chapter: string;
+  voice: VoiceSettings;
+  auto_cast: Record<string, string>;
+  captions: CaptionSettings;
+  music: MusicSettings;
+  profiles: CharacterProfile[];
+  aspect_ratio: AspectPreset;
+  media_fit_mode: MediaFitMode;
+  media_transition: MediaTransition;
+  sync_scenes: boolean;
+  seed: number;
+}
+
+export interface Project extends Partial<ProjectData> {
+  id: string;
+  name: string;
+  updated: number;
+}
+
+export interface ProjectSummary {
+  id: string;
+  name: string;
+  updated: number;
+  chapters: number;
+}
+
+export interface BuildScriptResponse {
+  lines: ScriptLine[];
+  characters: DetectedCharacter[];
+  used_brain: string;
+  note: string;
+}
 
 export interface SystemHealth {
   status: string;
@@ -66,6 +194,8 @@ export interface MediaTimelineItem {
   trim_start: number;
   trim_end?: number | null;
   ken_burns: boolean;
+  paragraph_start?: number | null;
+  paragraph_end?: number | null;
 }
 
 export interface MediaTimelinePayloadItem {
@@ -76,6 +206,8 @@ export interface MediaTimelinePayloadItem {
   trim_start: number;
   trim_end?: number | null;
   ken_burns: boolean;
+  paragraph_start?: number | null;
+  paragraph_end?: number | null;
 }
 
 export interface VoiceInfo {
@@ -98,6 +230,8 @@ export interface VoiceSettings {
   expressive_prosody?: boolean;
   auto_cast_voices?: boolean;
   character_voices?: Record<string, string>;
+  emotion_strength?: number;
+  pronunciations?: Record<string, string>;
 }
 
 export interface DetectedCharacter {
@@ -106,12 +240,6 @@ export interface DetectedCharacter {
   line_count: number;
   suggested_voice: string;
   sample_line: string;
-}
-
-export interface AnalyzeCastResponse {
-  characters: DetectedCharacter[];
-  dialogue_lines: number;
-  total_paragraphs: number;
 }
 
 export interface CaptionSettings {
@@ -125,10 +253,15 @@ export interface CaptionSettings {
   backdrop: boolean;
   uppercase: boolean;
   outline_width: number;
+  animation: CaptionAnimation;
+  speaker_colors: boolean;
+  speaker_color_map: Record<string, string>;
+  emotion_styles: boolean;
 }
 
 export interface RenderStatus {
   job_id: string;
+  title: string;
   state: RenderState;
   stage_label: string;
   progress: number;
@@ -177,6 +310,7 @@ export interface ScenePlanItem {
   paragraph_start: number;
   paragraph_end: number;
   duration: number;
+  characters?: string[];
   image_path?: string | null;
   image_info?: VideoInfo | null;
 }
@@ -185,6 +319,7 @@ export interface PlanScenesResponse {
   character_sheet: string;
   scenes: ScenePlanItem[];
   used_brain: string;
+  character_looks: Record<string, string>;
 }
 
 export interface GenerateSceneImageResponse {
@@ -203,4 +338,8 @@ export interface SavedConfig {
   voice_settings?: Partial<VoiceSettings>;
   caption_settings?: Partial<CaptionSettings>;
   ai_settings?: Partial<AISettings>;
+  tts_engines?: Partial<TTSEngineSettings>;
+  caption_presets?: CaptionPresetEntry[];
+  export_options?: Partial<ExportOptions>;
+  last_project_id?: string;
 }

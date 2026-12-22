@@ -1,33 +1,71 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type SetStateAction } from "react";
 import { api } from "./api";
 import { AIStudioTab } from "./components/AIStudioTab";
 import { BackgroundTab } from "./components/BackgroundTab";
 import { CaptionsTab } from "./components/CaptionsTab";
+import { CastTab } from "./components/CastTab";
 import { ChapterEditor } from "./components/ChapterEditor";
 import { ExportDock } from "./components/ExportDock";
+import { MusicTab } from "./components/MusicTab";
 import { PreviewStage } from "./components/PreviewStage";
+import { ProjectMenu, type SaveState } from "./components/ProjectMenu";
+import { ScriptTab } from "./components/ScriptTab";
 import { TopBar } from "./components/TopBar";
 import { VoiceTab } from "./components/VoiceTab";
 import { detectLanguage } from "./language";
+import {
+  DEFAULT_CAPTIONS,
+  DEFAULT_EXPORT,
+  DEFAULT_MUSIC,
+  DEFAULT_VOICE,
+  completeProject,
+  extendAutoCast,
+  newChapter,
+  withCast,
+} from "./project";
+import { useRenderQueue } from "./useRenderQueue";
 import { estimateNarrationSeconds, scenesToTimelineItems } from "./utils/media";
+import { castColors, isExpressiveVoice, paragraphMapper, profilesInScene, voiceSourceOf } from "./utils/story";
 import type {
   AISettings,
   AspectPreset,
+  CaptionPresetEntry,
   CaptionSettings,
+  Chapter,
+  CharacterProfile,
   DetectedCharacter,
+  ExportOptions,
   MediaFitMode,
   MediaTimelineItem,
   MediaTransition,
+  MusicSettings,
+  MusicTrack,
+  NarrationStatus,
   OutputQuality,
-  RenderStatus,
+  Project,
+  ProjectData,
+  ProjectSummary,
   ScenePlanItem,
+  ScriptLine,
   SystemHealth,
+  TTSEngineSettings,
   VideoInfo,
+  VisualStylePreset,
   VoiceInfo,
   VoiceSettings,
 } from "./types";
 
-type ControlTab = "voice" | "captions" | "background" | "ai";
+type ControlTab = "script" | "voice" | "cast" | "captions" | "background" | "music" | "ai";
+
+const TABS: { id: ControlTab; label: string }[] = [
+  { id: "script", label: "Script" },
+  { id: "voice", label: "Voice" },
+  { id: "cast", label: "Cast" },
+  { id: "captions", label: "Captions" },
+  { id: "background", label: "Visuals" },
+  { id: "music", label: "Music" },
+  { id: "ai", label: "AI Studio" },
+];
 
 const DEFAULT_AI: AISettings = {
   enabled: true,
@@ -47,87 +85,144 @@ const DEFAULT_AI: AISettings = {
   custom_style: "",
 };
 
-const DEFAULT_VOICE: VoiceSettings = {
-  voice: "en-US-BrianNeural",
-  speed: 1.0,
-  pitch: 0,
-  skip_speaker_tags: true,
-  normalize_novel_text: true,
-  expressive_prosody: true,
-  auto_cast_voices: true,
-  character_voices: {},
+const DEFAULT_ENGINES: TTSEngineSettings = {
+  gemini_api_key: "",
+  gemini_model: "gemini-3.8-flash-tts",
+  chatterbox_url: "",
 };
 
-const DEFAULT_CAPTIONS: CaptionSettings = {
-  preset: "karaoke",
-  font_family: "Montserrat ExtraBold",
-  words_per_chunk: 4,
-  font_size: 100,
-  highlight_color: "#F59E0B",
-  text_color: "#FFFFFF",
-  vertical_position: 78,
-  backdrop: true,
-  uppercase: false,
-  outline_width: 3,
+const PORTRAIT_STYLE: Record<VisualStylePreset, string> = {
+  anime_ln: "anime light novel illustration, clean line art",
+  dark_fantasy: "dark fantasy painting, dramatic light",
+  cinematic: "cinematic film still, natural light",
+  manga_ink: "black and white manga ink drawing",
+  watercolor: "soft watercolor illustration",
+  custom: "",
 };
+
+const message = (err: unknown, fallback: string) => (err instanceof Error ? err.message : fallback);
+const sleep = (ms: number) => new Promise((r) => window.setTimeout(r, ms));
 
 export default function App() {
   const [health, setHealth] = useState<SystemHealth | null>(null);
-  const [chapterTitle, setChapterTitle] = useState("");
-  const [chapterText, setChapterText] = useState("");
-  const [activeTab, setActiveTab] = useState<ControlTab>("captions");
+  const [toastError, setToastError] = useState<string | null>(null);
+  const [activeTab, setActiveTab] = useState<ControlTab>("script");
 
-  const [voices, setVoices] = useState<VoiceInfo[]>([]);
-  const [loadingVoices, setLoadingVoices] = useState(true);
-  const [detectedCharacters, setDetectedCharacters] = useState<DetectedCharacter[]>([]);
+  // ---- Everything saved with the novel
+  const [project, setProject] = useState<{ id: string; name: string } | null>(null);
+  const [projects, setProjects] = useState<ProjectSummary[]>([]);
+  const [saveState, setSaveState] = useState<SaveState>("saved");
+  const [projectBusy, setProjectBusy] = useState(true);
+  const [chapters, setChapters] = useState<Chapter[]>(() => [newChapter()]);
+  const [chapterId, setChapterId] = useState(() => chapters[0].id);
   const [voiceSettings, setVoiceSettings] = useState<VoiceSettings>(DEFAULT_VOICE);
+  const [autoCast, setAutoCast] = useState<Record<string, string>>({});
   const [captionSettings, setCaptionSettings] = useState<CaptionSettings>(DEFAULT_CAPTIONS);
-  const [outputQuality, setOutputQuality] = useState<OutputQuality>("auto_1080p");
+  const [music, setMusic] = useState<MusicSettings>(DEFAULT_MUSIC);
+  const [profiles, setProfiles] = useState<CharacterProfile[]>([]);
   const [aspectRatio, setAspectRatio] = useState<AspectPreset>("auto");
   const [mediaFitMode, setMediaFitMode] = useState<MediaFitMode>("loop");
   const [mediaTransition, setMediaTransition] = useState<MediaTransition>("cut");
+  const [syncScenes, setSyncScenes] = useState(true);
+  const [seed, setSeed] = useState(1);
+
+  // ---- Settings shared by every novel
+  const [outputQuality, setOutputQuality] = useState<OutputQuality>("auto_1080p");
   const [aiSettings, setAiSettings] = useState<AISettings>(DEFAULT_AI);
-  const [aiScenes, setAiScenes] = useState<ScenePlanItem[]>([]);
+  const [engines, setEngines] = useState<TTSEngineSettings>(DEFAULT_ENGINES);
+  const [captionStyles, setCaptionStyles] = useState<CaptionPresetEntry[]>([]);
+  const [exportOptions, setExportOptions] = useState<ExportOptions>(DEFAULT_EXPORT);
+
+  // ---- The open chapter
+  const chapter = chapters.find((c) => c.id === chapterId) ?? chapters[0];
+  const { title: chapterTitle, text: chapterText, script, scenes: aiScenes, media_items: mediaItems } = chapter;
+  const chapterRef = useRef(chapter);
+  chapterRef.current = chapter;
+
+  const chapterSetter = useCallback(
+    <K extends "title" | "text" | "script" | "scenes" | "media_items">(key: K) =>
+      (value: SetStateAction<Chapter[K]>) => {
+        const id = chapterRef.current.id;
+        setChapters((prev) =>
+          prev.map((c) =>
+            c.id !== id
+              ? c
+              : { ...c, [key]: typeof value === "function" ? (value as (p: Chapter[K]) => Chapter[K])(c[key]) : value }
+          )
+        );
+      },
+    []
+  );
+  const setChapterTitle = useMemo(() => chapterSetter("title"), [chapterSetter]);
+  const setChapterText = useMemo(() => chapterSetter("text"), [chapterSetter]);
+  const setScript = useMemo(() => chapterSetter("script"), [chapterSetter]);
+  const setAiScenes = useMemo(() => chapterSetter("scenes"), [chapterSetter]);
+  const setMediaItems = useMemo(() => chapterSetter("media_items"), [chapterSetter]);
+
+  // ---- Voices, script and cast
+  const [voices, setVoices] = useState<VoiceInfo[]>([]);
+  const [loadingVoices, setLoadingVoices] = useState(true);
+  const [characters, setCharacters] = useState<DetectedCharacter[]>([]);
+  const [directing, setDirecting] = useState(false);
+  const [scriptNote, setScriptNote] = useState("");
+  const [scriptNonce, setScriptNonce] = useState(0);
+  const [sounds, setSounds] = useState<{ music: MusicTrack[]; sfx: { path: string; label: string }[] }>({ music: [], sfx: [] });
+
+  // ---- AI pictures
   const [aiUsedBrain, setAiUsedBrain] = useState("Built-in Offline Director");
   const [aiPlanning, setAiPlanning] = useState(false);
   const [aiGenerating, setAiGenerating] = useState(false);
   const [aiGenProgress, setAiGenProgress] = useState<{ done: number; total: number } | null>(null);
   const [aiBusySceneId, setAiBusySceneId] = useState<string | null>(null);
+  const [portraitBusy, setPortraitBusy] = useState<string | null>(null);
   const aiCancelRef = useRef(false);
   const aiScenesRef = useRef<ScenePlanItem[]>([]);
-  useEffect(() => {
-    aiScenesRef.current = aiScenes;
-  }, [aiScenes]);
+  aiScenesRef.current = aiScenes;
 
+  const [selectedMediaId, setSelectedMediaId] = useState<string | null>(null);
+  const [pickingMedia, setPickingMedia] = useState(false);
+
+  // ---- Sound previews and full narration
+  const [lineAudio, setLineAudio] = useState<{ id: string; state: "loading" | "playing" } | null>(null);
+  const audioRef = useRef<HTMLAudioElement | null>(null);
+  const audioUrlRef = useRef<string | null>(null);
+  const audioTokenRef = useRef(0);
+  const [narration, setNarration] = useState<{ key: string; status: NarrationStatus } | null>(null);
+  const [activeLineId, setActiveLineId] = useState<string | null>(null);
+  const [seekRequest, setSeekRequest] = useState<{ lineId: string } | null>(null);
+
+  const queue = useRenderQueue();
+  const [preparingBatch, setPreparingBatch] = useState(false);
+
+  // Work that writes into the open chapter; switching away meanwhile would lose it
+  const locked = directing || aiPlanning || aiGenerating || aiBusySceneId !== null || pickingMedia || portraitBusy !== null;
+
+  const effectiveVoice = useMemo(() => withCast(voiceSettings, autoCast), [voiceSettings, autoCast]);
+  const colorsFor = useCallback(
+    (cast: Record<string, string>) =>
+      castColors([...Object.keys(cast), ...characters.map((c) => c.name), ...profiles.map((p) => p.name)], profiles),
+    [characters, profiles]
+  );
+  const colors = useMemo(() => colorsFor(autoCast), [colorsFor, autoCast]);
   const detectedLang = useMemo(
     () => detectLanguage(chapterText.trim() ? chapterText : chapterTitle),
     [chapterText, chapterTitle]
   );
 
+  const narrationKey = useMemo(
+    () => JSON.stringify([chapterTitle, chapterText, effectiveVoice, script.map(({ id: _id, source: _s, sfx: _x, ...rest }) => rest)]),
+    [chapterTitle, chapterText, effectiveVoice, script]
+  );
+  const narrationStale = narration?.status.state === "done" && narration.key !== narrationKey;
   const estimatedAudioSec = useMemo(
-    () => estimateNarrationSeconds(chapterTitle, chapterText, voiceSettings.speed),
-    [chapterTitle, chapterText, voiceSettings.speed]
+    () =>
+      narration?.status.state === "done" && !narrationStale
+        ? Math.round(narration.status.duration)
+        : estimateNarrationSeconds(chapterTitle, chapterText, voiceSettings.speed),
+    [narration, narrationStale, chapterTitle, chapterText, voiceSettings.speed]
   );
 
-  const [mediaItems, setMediaItems] = useState<MediaTimelineItem[]>([]);
-  const [selectedMediaId, setSelectedMediaId] = useState<string | null>(null);
-  const [pickingMedia, setPickingMedia] = useState(false);
-
-  const [previewVoiceState, setPreviewVoiceState] = useState<"idle" | "loading" | "playing">("idle");
-  const audioRef = useRef<HTMLAudioElement | null>(null);
-  const audioUrlRef = useRef<string | null>(null);
-
-  const [renderStatus, setRenderStatus] = useState<RenderStatus | null>(null);
-  const eventSourceRef = useRef<EventSource | null>(null);
-  const [toastError, setToastError] = useState<string | null>(null);
-  const configLoadedRef = useRef(false);
-
-  useEffect(() => {
-    return () => {
-      eventSourceRef.current?.close();
-      eventSourceRef.current = null;
-    };
-  }, []);
+  // ------------------------------------------------------------ lifecycle
 
   // Persistent WebSocket lifecycle connection (immune to background tab timer throttling)
   useEffect(() => {
@@ -160,106 +255,301 @@ export default function App() {
   const refreshVoices = useCallback(async () => {
     setLoadingVoices(true);
     try {
-      const list = await api.listVoices();
-      setVoices(list);
+      setVoices(await api.listVoices());
     } catch (err) {
-      setToastError(err instanceof Error ? err.message : "Could not load voices");
+      setToastError(message(err, "Could not load voices"));
     } finally {
       setLoadingVoices(false);
     }
   }, []);
 
-  // Initial load: health, saved preferences, voices
-  useEffect(() => {
-    api.getHealth().then(setHealth).catch(() => {});
-
-    api
-      .getConfig()
-      .then((cfg) => {
-        if (cfg.voice_settings) {
-          setVoiceSettings((prev) => ({ ...prev, ...cfg.voice_settings }));
-        }
-        if (cfg.caption_settings) {
-          setCaptionSettings((prev) => ({ ...prev, ...cfg.caption_settings }));
-        }
-        if (cfg.output_quality) {
-          setOutputQuality(cfg.output_quality);
-        }
-        if (cfg.aspect_ratio) {
-          setAspectRatio(cfg.aspect_ratio);
-        }
-        if (cfg.media_fit_mode) {
-          setMediaFitMode(cfg.media_fit_mode);
-        }
-        if (cfg.media_transition) {
-          setMediaTransition(cfg.media_transition);
-        }
-        if (cfg.ai_settings) {
-          setAiSettings((prev) => ({ ...prev, ...cfg.ai_settings }));
-        }
-      })
-      .catch(() => {})
-      .finally(() => {
-        configLoadedRef.current = true;
-      });
-
-    refreshVoices();
-  }, [refreshVoices]);
-
   // Automatically reload Online Edge TTS voices if internet reconnects while Notcher is open
   useEffect(() => {
-    const handleOnline = () => {
-      refreshVoices();
-    };
-    window.addEventListener("online", handleOnline);
-    return () => window.removeEventListener("online", handleOnline);
+    window.addEventListener("online", refreshVoices);
+    return () => window.removeEventListener("online", refreshVoices);
   }, [refreshVoices]);
 
-  // Persist voice, caption, quality, aspect & timeline preferences gently
+  // ------------------------------------------------------------- projects
+
+  const data: ProjectData = {
+    chapters,
+    current_chapter: chapter.id,
+    voice: voiceSettings,
+    auto_cast: autoCast,
+    captions: captionSettings,
+    music,
+    profiles,
+    aspect_ratio: aspectRatio,
+    media_fit_mode: mediaFitMode,
+    media_transition: mediaTransition,
+    sync_scenes: syncScenes,
+    seed,
+  };
+  const liveRef = useRef<{ project: typeof project; data: ProjectData }>({ project, data });
+  liveRef.current = { project, data };
+  const savedRef = useRef<{ id: string; body: string } | null>(null);
+  const saveChainRef = useRef<Promise<boolean>>(Promise.resolve(true));
+
+  const serialize = () => {
+    const live = liveRef.current;
+    return live.project ? { id: live.project.id, body: JSON.stringify({ name: live.project.name, ...live.data }) } : null;
+  };
+
+  /** Save now if anything changed. Resolves to false when the save failed. */
+  const flushSave = useCallback((): Promise<boolean> => {
+    const next = serialize();
+    if (!next || (savedRef.current?.id === next.id && savedRef.current.body === next.body)) return saveChainRef.current;
+    setSaveState("saving");
+    saveChainRef.current = saveChainRef.current
+      .then(() => api.saveProject(next.id, next.body))
+      .then(() => {
+        savedRef.current = next;
+        setSaveState("saved");
+        return true;
+      })
+      .catch(() => {
+        setSaveState("error");
+        return false;
+      });
+    return saveChainRef.current;
+  }, []);
+
+  const openProject = useCallback((p: Project, fallback: Partial<ProjectData> = {}) => {
+    const d = completeProject(p, fallback);
+    setProject({ id: p.id, name: p.name });
+    setChapters(d.chapters);
+    setChapterId(d.current_chapter);
+    setVoiceSettings(d.voice);
+    setAutoCast(d.auto_cast);
+    setCaptionSettings(d.captions);
+    setMusic(d.music);
+    setProfiles(d.profiles);
+    setAspectRatio(d.aspect_ratio);
+    setMediaFitMode(d.media_fit_mode);
+    setMediaTransition(d.media_transition);
+    setSyncScenes(d.sync_scenes);
+    setSeed(d.seed);
+    setCharacters([]);
+    setNarration(null);
+    setScriptNote("");
+    setSelectedMediaId(d.chapters.find((c) => c.id === d.current_chapter)?.media_items[0]?.id ?? null);
+    api.saveConfig({ last_project_id: p.id }).catch(() => {});
+  }, []);
+
+  // A freshly opened project counts as saved until something changes
   useEffect(() => {
-    if (!configLoadedRef.current) return;
+    if (project && savedRef.current?.id !== project.id) {
+      savedRef.current = serialize();
+      setSaveState("saved");
+    }
+  }, [project]);
+
+  useEffect(() => {
+    if (!project) return;
+    const t = window.setTimeout(flushSave, 600);
+    return () => window.clearTimeout(t);
+  }, [
+    project, chapters, chapterId, voiceSettings, autoCast, captionSettings, music, profiles, aspectRatio, mediaFitMode,
+    mediaTransition, syncScenes, seed, flushSave,
+  ]);
+  useEffect(() => {
+    window.addEventListener("pagehide", flushSave);
+    return () => window.removeEventListener("pagehide", flushSave);
+  }, [flushSave]);
+
+  const refreshProjects = useCallback(() => api.listProjects().then(setProjects).catch(() => {}), []);
+
+  // Startup: shared settings, then the novel that was open last
+  const startedRef = useRef(false);
+  useEffect(() => {
+    if (startedRef.current) return;
+    startedRef.current = true;
+    api.getHealth().then(setHealth).catch(() => {});
+    api.listSounds().then(setSounds).catch(() => {});
+    refreshVoices();
+    (async () => {
+      try {
+        const cfg = await api.getConfig();
+        if (cfg.output_quality) setOutputQuality(cfg.output_quality);
+        if (cfg.ai_settings) setAiSettings((prev) => ({ ...prev, ...cfg.ai_settings }));
+        if (cfg.tts_engines) setEngines((prev) => ({ ...prev, ...cfg.tts_engines }));
+        if (cfg.caption_presets) setCaptionStyles(cfg.caption_presets);
+        if (cfg.export_options) setExportOptions((prev) => ({ ...prev, ...cfg.export_options }));
+
+        const list = await api.listProjects();
+        setProjects(list);
+        const wanted = list.find((p) => p.id === cfg.last_project_id) ?? list[0];
+        if (wanted) {
+          openProject(await api.loadProject(wanted.id));
+        } else {
+          // First run with projects: carry over the settings used so far, character voices included
+          const first = completeProject({}, {
+            voice: { ...DEFAULT_VOICE, ...cfg.voice_settings },
+            captions: { ...DEFAULT_CAPTIONS, ...cfg.caption_settings },
+            aspect_ratio: cfg.aspect_ratio,
+            media_fit_mode: cfg.media_fit_mode,
+            media_transition: cfg.media_transition,
+          });
+          openProject(await api.createProject("My novel", first));
+          refreshProjects();
+        }
+      } catch (err) {
+        setToastError(`Your novels could not be loaded, so changes will not be saved: ${message(err, "unknown error")}`);
+      } finally {
+        setProjectBusy(false);
+      }
+    })();
+  }, [openProject, refreshProjects, refreshVoices]);
+
+  // Shared settings; character voices and pronunciations belong to each novel instead
+  useEffect(() => {
+    if (!project) return;
     const t = window.setTimeout(() => {
+      const { character_voices: _c, pronunciations: _p, ...voiceDefaults } = voiceSettings;
       api
         .saveConfig({
-          voice_settings: voiceSettings,
+          voice_settings: voiceDefaults,
           caption_settings: captionSettings,
           output_quality: outputQuality,
           aspect_ratio: aspectRatio,
           media_fit_mode: mediaFitMode,
           media_transition: mediaTransition,
           ai_settings: aiSettings,
+          caption_presets: captionStyles,
+          export_options: exportOptions,
         })
         .catch(() => {});
     }, 500);
     return () => window.clearTimeout(t);
-  }, [voiceSettings, captionSettings, outputQuality, aspectRatio, mediaFitMode, mediaTransition, aiSettings]);
+  }, [
+    project, voiceSettings, captionSettings, outputQuality, aspectRatio, mediaFitMode, mediaTransition, aiSettings,
+    captionStyles, exportOptions,
+  ]);
 
-  const stopVoicePreview = useCallback(() => {
-    if (audioRef.current) {
-      audioRef.current.pause();
-      audioRef.current = null;
-    }
-    if (audioUrlRef.current) {
-      URL.revokeObjectURL(audioUrlRef.current);
-      audioUrlRef.current = null;
-    }
-    setPreviewVoiceState("idle");
+  /** Runs a project change once the open novel is safely saved. */
+  const switchProject = useCallback(
+    async (action: () => Promise<void>) => {
+      setToastError(null);
+      setProjectBusy(true);
+      try {
+        if (!(await flushSave())) throw new Error("The open novel could not be saved, so it was left open.");
+        await action();
+        await refreshProjects();
+      } catch (err) {
+        setToastError(message(err, "Could not change novels"));
+      } finally {
+        setProjectBusy(false);
+      }
+    },
+    [flushSave, refreshProjects]
+  );
+
+  /** A new novel starts with the current look and narrator, but none of the characters. */
+  const createProject = useCallback(
+    async (name: string, newChapters: Chapter[]) => {
+      const d = liveRef.current.data;
+      openProject(
+        await api.createProject(
+          name,
+          completeProject({ chapters: newChapters }, {
+            ...d,
+            voice: { ...d.voice, character_voices: {}, pronunciations: {} },
+            captions: { ...d.captions, speaker_color_map: {} },
+          })
+        )
+      );
+    },
+    [openProject]
+  );
+
+  const handleImportBook = (file: File) =>
+    switchProject(async () => {
+      const book = await api.importBook(file);
+      const imported = book.chapters.map((c) => newChapter(c.title, c.text));
+      const empty = liveRef.current.data.chapters.every((c) => !c.text.trim() && c.media_items.length === 0);
+      if (empty && liveRef.current.project) {
+        setProject({ ...liveRef.current.project, name: book.title });
+        setChapters(imported);
+        setChapterId(imported[0].id);
+      } else {
+        await createProject(book.title, imported);
+      }
+    });
+
+  const handleDeleteProject = (target: ProjectSummary) => {
+    if (!window.confirm(`Delete "${target.name}"? It moves to the projects\\.trash folder.`)) return;
+    switchProject(async () => {
+      await api.deleteProject(target.id);
+      if (target.id !== liveRef.current.project?.id) return;
+      const rest = (await api.listProjects())[0];
+      if (rest) openProject(await api.loadProject(rest.id));
+      else await createProject("My novel", [newChapter()]);
+    });
+  };
+
+  // ------------------------------------------------------------- chapters
+
+  const selectChapter = useCallback((id: string) => {
+    setChapterId(id);
+    setCharacters([]);
+    setNarration(null);
+    setScriptNote("");
+    setSelectedMediaId(liveRef.current.data.chapters.find((c) => c.id === id)?.media_items[0]?.id ?? null);
   }, []);
 
-  // Automatically detect dialogue characters & auto-cast voices whenever chapter text or narrator voice changes
+  const handleAddChapter = () => {
+    const created = newChapter();
+    setChapters((prev) => {
+      const at = prev.findIndex((c) => c.id === chapterRef.current.id) + 1;
+      return [...prev.slice(0, at), created, ...prev.slice(at)];
+    });
+    selectChapter(created.id);
+  };
+
+  const handleDeleteChapter = () => {
+    const c = chapterRef.current;
+    if (c.text.trim() && !window.confirm(`Delete "${c.title || "Untitled chapter"}" from this novel? This cannot be undone.`)) return;
+    const at = chapters.findIndex((x) => x.id === c.id);
+    selectChapter((chapters[at + 1] ?? chapters[at - 1]).id);
+    setChapters((prev) => prev.filter((x) => x.id !== c.id));
+  };
+
+  // --------------------------------------------------------- script & cast
+
+  // Rebuild the script whenever the words change; hand-made and AI choices are kept
   useEffect(() => {
-    const trimmed = chapterText.trim();
-    if (!trimmed) {
-      setDetectedCharacters([]);
+    if (!chapterText.trim()) {
+      setCharacters([]);
       return;
     }
+    if (directing) return;
     let cancelled = false;
     const timer = window.setTimeout(() => {
-      const sourcePref = voiceSettings.voice.startsWith("local:") ? "local" : "online";
+      const sent = chapterRef.current.script;
       api
-        .analyzeCast(trimmed, voiceSettings.voice, sourcePref)
+        .buildScript({
+          text: chapterText,
+          narrator_voice: voiceSettings.voice,
+          source_preference: voiceSourceOf(voiceSettings.voice),
+          previous: sent,
+        })
         .then((res) => {
-          if (!cancelled) setDetectedCharacters(res.characters || []);
+          if (cancelled) return;
+          if (chapterRef.current.script !== sent) {
+            setScriptNonce((n) => n + 1); // edited meanwhile: ask again with the edits
+            return;
+          }
+          const moved = paragraphMapper(sent, res.lines);
+          if (moved) {
+            const shift = <T extends { paragraph_start?: number | null; paragraph_end?: number | null }>(x: T): T =>
+              x.paragraph_start == null
+                ? x
+                : { ...x, paragraph_start: moved(x.paragraph_start), paragraph_end: moved(x.paragraph_end ?? x.paragraph_start) };
+            setAiScenes((prev) => prev.map(shift));
+            setMediaItems((prev) => prev.map(shift));
+          }
+          setScript(res.lines);
+          setCharacters(res.characters);
         })
         .catch(() => {});
     }, 350);
@@ -267,69 +557,189 @@ export default function App() {
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [chapterText, voiceSettings.voice, voices.length]);
+  }, [chapterId, chapterText, voiceSettings.voice, voices.length, scriptNonce, directing, setAiScenes, setMediaItems, setScript]);
 
-  const handleToggleVoicePreview = useCallback(
-    async (overrideVoice?: string, sampleText?: string) => {
-      if (previewVoiceState === "playing" && !overrideVoice) {
-        stopVoicePreview();
-        return;
-      }
-      if (previewVoiceState === "playing") {
-        stopVoicePreview();
-      }
+  useEffect(() => {
+    if (characters.length === 0 || voices.length === 0) return;
+    setAutoCast((prev) => extendAutoCast(prev, characters, voices, voiceSettings.voice));
+  }, [characters, voices, voiceSettings.voice]);
+
+  const handleDirectScript = async () => {
+    setToastError(null);
+    setDirecting(true);
+    try {
+      const res = await api.buildScript({
+        text: chapterText,
+        narrator_voice: voiceSettings.voice,
+        source_preference: voiceSourceOf(voiceSettings.voice),
+        previous: chapterRef.current.script,
+        use_ai: true,
+        known_characters: profiles.map((p) => p.name),
+        ai: aiSettings,
+      });
+      setScript((prev) =>
+        res.lines.map((l) => prev.find((x) => x.id === l.id && x.text === l.text && x.source === "user") ?? l)
+      );
+      setCharacters(res.characters);
+      setScriptNote(res.note || `Directed by ${res.used_brain}`);
+    } catch (err) {
+      setToastError(message(err, "AI direction failed"));
+    } finally {
+      setDirecting(false);
+    }
+  };
+
+  const updateLine = useCallback(
+    (id: string, patch: Partial<ScriptLine>) =>
+      setScript((prev) =>
+        prev.map((l) => (l.id === id ? { ...l, ...patch, source: "take" in patch ? l.source : "user" } : l))
+      ),
+    [setScript]
+  );
+
+  const resetLine = (id: string) => {
+    setScript((prev) => prev.map((l) => (l.id === id ? { ...l, source: "auto", take: 0 } : l)));
+    setScriptNonce((n) => n + 1);
+  };
+
+  const voiceForLine = useCallback(
+    (line: ScriptLine) => {
+      const wanted = line.speaker?.toLowerCase();
+      const hit = wanted && Object.entries(effectiveVoice.character_voices ?? {}).find(([n]) => n.toLowerCase() === wanted);
+      return (hit && hit[1]) || effectiveVoice.voice;
+    },
+    [effectiveVoice]
+  );
+
+  const updateProfile = useCallback(
+    (name: string, patch: Partial<CharacterProfile>) =>
+      setProfiles((prev) =>
+        prev.some((p) => p.name === name)
+          ? prev.map((p) => (p.name === name ? { ...p, ...patch } : p))
+          : [
+              ...prev,
+              { name, gender: characters.find((c) => c.name === name)?.gender ?? "unknown", look: "", color: "", ...patch },
+            ]
+      ),
+    [characters]
+  );
+
+  // -------------------------------------------------------- sound previews
+
+  const stopAudio = useCallback(() => {
+    audioTokenRef.current += 1;
+    audioRef.current?.pause();
+    audioRef.current = null;
+    if (audioUrlRef.current) URL.revokeObjectURL(audioUrlRef.current);
+    audioUrlRef.current = null;
+    setLineAudio(null);
+  }, []);
+
+  /** Play a short clip under an id; asking for the same id again stops it. */
+  const playClip = useCallback(
+    async (id: string, fetchClip: () => Promise<Blob>, restart = false) => {
+      const same = lineAudio?.id === id;
+      stopAudio();
+      if (same && !restart) return;
+      const token = audioTokenRef.current;
       setToastError(null);
-      setPreviewVoiceState("loading");
+      setLineAudio({ id, state: "loading" });
       try {
-        const previewSource = sampleText?.trim() || chapterTitle.trim() || chapterText.slice(0, 600);
-        const effVoice = overrideVoice
-          ? { ...voiceSettings, voice: overrideVoice }
-          : voiceSettings;
-        const blob = await api.previewVoice(previewSource, effVoice);
+        const blob = await fetchClip();
+        if (token !== audioTokenRef.current) return;
         const url = URL.createObjectURL(blob);
         audioUrlRef.current = url;
         const audio = new Audio(url);
         audioRef.current = audio;
-        audio.onended = () => stopVoicePreview();
-        audio.onerror = () => stopVoicePreview();
-        setPreviewVoiceState("playing");
+        audio.onended = stopAudio;
+        audio.onerror = stopAudio;
+        setLineAudio({ id, state: "playing" });
         await audio.play();
       } catch (err) {
-        stopVoicePreview();
-        setToastError(err instanceof Error ? err.message : "Voice preview failed");
+        if (token !== audioTokenRef.current) return;
+        stopAudio();
+        setToastError(message(err, "Voice preview failed"));
       }
     },
-    [chapterText, chapterTitle, previewVoiceState, stopVoicePreview, voiceSettings]
+    [lineAudio, stopAudio]
   );
 
-  const appendMediaInfos = useCallback((infos: VideoInfo[]) => {
-    if (infos.length === 0) return;
+  const previewVoice = (voice?: string, sample?: string) =>
+    playClip(
+      "voice",
+      () =>
+        api.previewVoice(
+          sample?.trim() || chapterTitle.trim() || chapterText.slice(0, 600),
+          voice ? { ...voiceSettings, voice } : voiceSettings
+        ),
+      Boolean(voice)
+    );
+  const previewVoiceState = lineAudio?.id === "voice" ? lineAudio.state : "idle";
+
+  // ------------------------------------------------------- full narration
+
+  const narrationJobRef = useRef<string | null>(null);
+  const handleNarrate = async () => {
+    stopAudio();
     setToastError(null);
-    const created: MediaTimelineItem[] = infos.map((info, idx) => {
-      const isImg = (info.media_type ?? "video") === "image";
-      return {
-        id: `${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 7)}`,
-        info,
-        duration: isImg ? 6.0 : Math.max(0.5, Number((info.duration || 6.0).toFixed(1))),
-        trim_start: 0,
-        trim_end: null,
-        ken_burns: isImg,
-      };
-    });
-    setMediaItems((prev) => {
-      const wasEmpty = prev.length === 0;
-      if (wasEmpty) {
-        const first = infos[0];
-        setCaptionSettings((cPrev) =>
-          cPrev.preset === "karaoke"
-            ? { ...cPrev, words_per_chunk: first.suggested_words_per_chunk }
-            : cPrev
+    const key = narrationKey;
+    try {
+      let status = await api.startNarration({ title: chapterTitle, text: chapterText, voice: effectiveVoice, script });
+      narrationJobRef.current = status.job_id;
+      setNarration({ key, status });
+      while (status.state === "working") {
+        await sleep(400);
+        if (narrationJobRef.current !== status.job_id) return;
+        status = await api.getNarration(status.job_id);
+        if (narrationJobRef.current !== status.job_id) return;
+        setNarration({ key, status });
+      }
+      if (status.state !== "done") setNarration(null);
+      if (status.state === "error") setToastError(status.error || "Narration failed");
+    } catch (err) {
+      narrationJobRef.current = null;
+      setNarration(null);
+      setToastError(message(err, "Narration failed"));
+    }
+  };
+
+  const handleCancelNarration = useCallback(() => {
+    const id = narrationJobRef.current;
+    narrationJobRef.current = null;
+    setNarration(null);
+    if (id) api.cancelNarration(id).catch(() => {});
+  }, []);
+
+  // Leaving a chapter ends its narration
+  useEffect(() => handleCancelNarration, [chapterId, project?.id, handleCancelNarration]);
+
+  // --------------------------------------------------------------- visuals
+
+  const appendMediaInfos = useCallback(
+    (infos: VideoInfo[]) => {
+      if (infos.length === 0) return;
+      setToastError(null);
+      const created: MediaTimelineItem[] = infos.map((info, idx) => {
+        const isImg = (info.media_type ?? "video") === "image";
+        return {
+          id: `${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 7)}`,
+          info,
+          duration: isImg ? 6.0 : Math.max(0.5, Number((info.duration || 6.0).toFixed(1))),
+          trim_start: 0,
+          trim_end: null,
+          ken_burns: isImg,
+        };
+      });
+      if (chapterRef.current.media_items.length === 0) {
+        setCaptionSettings((prev) =>
+          prev.preset === "karaoke" ? { ...prev, words_per_chunk: infos[0].suggested_words_per_chunk } : prev
         );
       }
-      return [...prev, ...created];
-    });
-    setSelectedMediaId(created[0].id);
-  }, []);
+      setMediaItems((prev) => [...prev, ...created]);
+      setSelectedMediaId(created[0].id);
+    },
+    [setMediaItems]
+  );
 
   const handlePickMedia = useCallback(async () => {
     setPickingMedia(true);
@@ -340,7 +750,7 @@ export default function App() {
         appendMediaInfos(res.items);
       }
     } catch (err) {
-      setToastError(err instanceof Error ? err.message : "Could not attach background media");
+      setToastError(message(err, "Could not attach background media"));
     } finally {
       setPickingMedia(false);
     }
@@ -354,12 +764,11 @@ export default function App() {
       try {
         const uploaded: VideoInfo[] = [];
         for (const f of files) {
-          const info = await api.uploadDroppedVideo(f);
-          uploaded.push(info);
+          uploaded.push(await api.uploadDroppedVideo(f, liveRef.current.project?.id ?? ""));
         }
         appendMediaInfos(uploaded);
       } catch (err) {
-        setToastError(err instanceof Error ? err.message : "Could not read dropped media");
+        setToastError(message(err, "Could not read dropped media"));
       } finally {
         setPickingMedia(false);
       }
@@ -367,35 +776,44 @@ export default function App() {
     [appendMediaInfos]
   );
 
-  const handleUpdateMediaItem = useCallback((id: string, patch: Partial<MediaTimelineItem>) => {
-    setMediaItems((prev) => prev.map((it) => (it.id === id ? { ...it, ...patch } : it)));
-  }, []);
+  const handleUpdateMediaItem = useCallback(
+    (id: string, patch: Partial<MediaTimelineItem>) =>
+      setMediaItems((prev) => prev.map((it) => (it.id === id ? { ...it, ...patch } : it))),
+    [setMediaItems]
+  );
 
-  const handleMoveMediaItem = useCallback((id: string, dir: -1 | 1) => {
-    setMediaItems((prev) => {
-      const idx = prev.findIndex((it) => it.id === id);
-      if (idx < 0) return prev;
-      const target = idx + dir;
-      if (target < 0 || target >= prev.length) return prev;
-      const copy = [...prev];
-      const [moved] = copy.splice(idx, 1);
-      copy.splice(target, 0, moved);
-      return copy;
-    });
-  }, []);
+  const handleMoveMediaItem = useCallback(
+    (id: string, dir: -1 | 1) =>
+      setMediaItems((prev) => {
+        const idx = prev.findIndex((it) => it.id === id);
+        const target = idx + dir;
+        if (idx < 0 || target < 0 || target >= prev.length) return prev;
+        // The two pictures trade places in the story too, not just in the list
+        const place = (it: MediaTimelineItem, at: MediaTimelineItem) => ({
+          ...it, paragraph_start: at.paragraph_start, paragraph_end: at.paragraph_end,
+        });
+        const copy = [...prev];
+        copy[idx] = place(prev[target], prev[idx]);
+        copy[target] = place(prev[idx], prev[target]);
+        return copy;
+      }),
+    [setMediaItems]
+  );
 
-  const handleRemoveMediaItem = useCallback((id: string) => {
-    setMediaItems((prev) => {
-      const next = prev.filter((it) => it.id !== id);
-      setSelectedMediaId((cur) => (cur === id ? next[0]?.id ?? null : cur));
-      return next;
-    });
-  }, []);
+  const handleRemoveMediaItem = useCallback(
+    (id: string) => {
+      setMediaItems((prev) => prev.filter((it) => it.id !== id));
+      setSelectedMediaId((cur) =>
+        cur === id ? chapterRef.current.media_items.find((it) => it.id !== id)?.id ?? null : cur
+      );
+    },
+    [setMediaItems]
+  );
 
   const handleClearMedia = useCallback(() => {
     setMediaItems([]);
     setSelectedMediaId(null);
-  }, []);
+  }, [setMediaItems]);
 
   const handleApplyAIScenesToTimeline = useCallback(
     (items: MediaTimelineItem[], mode: "replace" | "append") => {
@@ -407,17 +825,15 @@ export default function App() {
         setMediaTransition("crossfade");
       }
     },
-    []
+    [setMediaItems]
   );
 
-  const syncGeneratedScenesToTimeline = useCallback(
+  const commitScenes = useCallback(
     (list: ScenePlanItem[]) => {
-      const timelineItems = scenesToTimelineItems(list);
-      if (timelineItems.length > 0) {
-        handleApplyAIScenesToTimeline(timelineItems, "replace");
-      }
+      aiScenesRef.current = list;
+      setAiScenes(list);
     },
-    [handleApplyAIScenesToTimeline]
+    [setAiScenes]
   );
 
   const handlePlanAIScenes = useCallback(async (): Promise<ScenePlanItem[] | null> => {
@@ -434,38 +850,46 @@ export default function App() {
         estimated_duration_sec: Math.max(8, estimatedAudioSec || 25),
         aspect_ratio: aspectRatio === "auto" ? "16:9" : aspectRatio,
         ai: aiSettings,
+        characters: profiles,
+        script,
       });
-      setAiScenes(res.scenes);
-      aiScenesRef.current = res.scenes;
+      // Remember how the AI pictured everyone, so later chapters draw them the same way
+      for (const [name, look] of Object.entries(res.character_looks)) {
+        const known = profiles.find((p) => p.name.toLowerCase() === name.toLowerCase());
+        if (!known?.look.trim()) updateProfile(known?.name ?? name, { look: look.slice(0, 600) });
+      }
+      commitScenes(res.scenes);
       setAiUsedBrain(res.used_brain);
       return res.scenes;
     } catch (err) {
-      setToastError(err instanceof Error ? err.message : "Scene planning failed");
+      setToastError(message(err, "Scene planning failed"));
       return null;
     } finally {
       setAiPlanning(false);
     }
-  }, [aiSettings, aspectRatio, chapterText, chapterTitle, estimatedAudioSec]);
+  }, [aiSettings, aspectRatio, chapterText, chapterTitle, commitScenes, estimatedAudioSec, profiles, script, updateProfile]);
 
   const generateAndApplyScene = useCallback(
     async (scene: ScenePlanItem): Promise<ScenePlanItem[]> => {
+      const live = liveRef.current;
       const res = await api.generateSceneImage({
         scene_id: scene.id,
         prompt: scene.prompt,
         aspect_ratio: aspectRatio === "auto" ? "16:9" : aspectRatio,
         ai: aiSettings,
+        characters: profilesInScene(scene, live.data.profiles),
+        // Repeatable for a first picture; asking again should give a different one
+        seed: scene.image_info ? undefined : ((seed + scene.index) % 999_998) + 1,
+        project_id: live.project?.id ?? "",
       });
       const updated = aiScenesRef.current.map((s) =>
-        s.id === scene.id
-          ? { ...s, image_path: res.image_info.path, image_info: res.image_info }
-          : s
+        s.id === scene.id ? { ...s, image_path: res.image_info.path, image_info: res.image_info } : s
       );
-      setAiScenes(updated);
-      aiScenesRef.current = updated;
-      syncGeneratedScenesToTimeline(updated);
+      commitScenes(updated);
+      handleApplyAIScenesToTimeline(scenesToTimelineItems(updated), "replace");
       return updated;
     },
-    [aiSettings, aspectRatio, syncGeneratedScenesToTimeline]
+    [aiSettings, aspectRatio, commitScenes, handleApplyAIScenesToTimeline, seed]
   );
 
   const handleGenerateSingleScene = useCallback(
@@ -475,7 +899,7 @@ export default function App() {
       try {
         await generateAndApplyScene(scene);
       } catch (err) {
-        setToastError(err instanceof Error ? err.message : "Image generation failed");
+        setToastError(message(err, "Image generation failed"));
       } finally {
         setAiBusySceneId(null);
       }
@@ -496,29 +920,25 @@ export default function App() {
 
     // Resume from missing scenes if partially done; only regenerate all if every scene already has an image
     const hasMissing = working.some((s) => !s.image_info);
-    if (!hasMissing) {
-      working = working.map((s) => ({ ...s, image_path: null, image_info: null }));
-      setAiScenes(working);
-      aiScenesRef.current = working;
-    }
+    const redo = new Set(hasMissing ? [] : working.map((s) => s.id));
 
     aiCancelRef.current = false;
     setAiGenerating(true);
-    let doneCount = working.filter((s) => Boolean(s.image_info)).length;
+    let doneCount = working.filter((s) => s.image_info && !redo.has(s.id)).length;
     setAiGenProgress({ done: doneCount, total: working.length });
 
-    for (let i = 0; i < working.length; i++) {
+    for (const planned of working) {
       if (aiCancelRef.current) break;
-      const latest = aiScenesRef.current.find((x) => x.id === working[i].id);
-      if (!latest || latest.image_info) continue;
+      const latest = aiScenesRef.current.find((x) => x.id === planned.id);
+      if (!latest || (latest.image_info && !redo.has(latest.id))) continue;
 
       setAiBusySceneId(latest.id);
       try {
-        const nextList = await generateAndApplyScene(latest);
-        doneCount = nextList.filter((s) => Boolean(s.image_info)).length;
-        setAiGenProgress({ done: doneCount, total: nextList.length });
+        await generateAndApplyScene(latest);
+        doneCount += 1;
+        setAiGenProgress({ done: doneCount, total: working.length });
       } catch (err) {
-        setToastError(err instanceof Error ? err.message : `Failed on scene ${latest.index}`);
+        setToastError(message(err, `Failed on scene ${latest.index}`));
         break;
       }
     }
@@ -528,103 +948,125 @@ export default function App() {
     setAiGenProgress(null);
   }, [aiGenerating, generateAndApplyScene, handlePlanAIScenes]);
 
-  const handleStopAIGeneration = useCallback(() => {
-    aiCancelRef.current = true;
-  }, []);
+  const handleMakePortrait = async (name: string) => {
+    const profile = profiles.find((p) => p.name === name);
+    if (!profile) return;
+    setToastError(null);
+    setPortraitBusy(name);
+    try {
+      const style = aiSettings.style_preset === "custom" ? aiSettings.custom_style : PORTRAIT_STYLE[aiSettings.style_preset];
+      const res = await api.generateSceneImage({
+        scene_id: "portrait",
+        prompt: `Character portrait of one person: ${profile.look.trim()}. Upper body, facing the viewer, plain background. ${style}`,
+        aspect_ratio: "1:1",
+        ai: aiSettings,
+        characters: [],
+        project_id: project?.id ?? "",
+      });
+      updateProfile(name, { reference_image: res.image_info.path });
+    } catch (err) {
+      setToastError(message(err, "Portrait failed"));
+    } finally {
+      setPortraitBusy(null);
+    }
+  };
 
-  const handleStartRender = useCallback(async () => {
+  const handlePickPortrait = async (name: string) => {
+    try {
+      const res = await api.openMediaDialog();
+      const image = res.items?.find((i) => i.media_type === "image");
+      if (image) updateProfile(name, { reference_image: image.path });
+      else if (!res.cancelled) setToastError("Choose an image file for a character picture.");
+    } catch (err) {
+      setToastError(message(err, "Could not open the picture"));
+    }
+  };
+
+  // ---------------------------------------------------------------- render
+
+  const renderPayload = (c: Chapter, outputPath: string, cast: Record<string, string>) => ({
+    title: c.title,
+    text: c.text,
+    video_path: c.media_items[0].info.path,
+    media_items: c.media_items.map((it) => ({
+      id: it.id,
+      path: it.info.path,
+      media_type: it.info.media_type ?? "video",
+      duration: it.duration,
+      trim_start: it.trim_start,
+      trim_end: it.trim_end ?? null,
+      ken_burns: it.ken_burns,
+      paragraph_start: it.paragraph_start ?? null,
+      paragraph_end: it.paragraph_end ?? null,
+    })),
+    media_fit_mode: mediaFitMode,
+    media_transition: mediaTransition,
+    transition_duration: 0.4,
+    output_path: outputPath,
+    output_quality: outputQuality,
+    aspect_ratio: aspectRatio,
+    voice: withCast(voiceSettings, cast),
+    captions: { ...captionSettings, speaker_color_map: colorsFor(cast) },
+    script: c.script,
+    sync_scenes: syncScenes,
+    music,
+    ...exportOptions,
+  });
+
+  const handleStartRender = async () => {
     if (mediaItems.length === 0 || !chapterText.trim()) return;
     setToastError(null);
-    stopVoicePreview();
-
+    stopAudio();
     try {
       // Prompt native Windows Save As dialog on every render (using title for filename when present)
       const saveChoice = await api.saveMp4Dialog(chapterTitle, chapterText);
-      if (saveChoice.cancelled || !saveChoice.path) {
-        return;
-      }
-
-      const initialStatus = await api.startRender({
-        title: chapterTitle,
-        text: chapterText,
-        video_path: mediaItems[0].info.path,
-        media_items: mediaItems.map((it) => ({
-          id: it.id,
-          path: it.info.path,
-          media_type: it.info.media_type ?? "video",
-          duration: it.duration,
-          trim_start: it.trim_start,
-          trim_end: it.trim_end ?? null,
-          ken_burns: it.ken_burns,
-        })),
-        media_fit_mode: mediaFitMode,
-        media_transition: mediaTransition,
-        transition_duration: 0.4,
-        output_path: saveChoice.path,
-        output_quality: outputQuality,
-        aspect_ratio: aspectRatio,
-        voice: voiceSettings,
-        captions: captionSettings,
-      });
-      setRenderStatus(initialStatus);
-
-      if (eventSourceRef.current) {
-        eventSourceRef.current.close();
-      }
-      const es = new EventSource(`/api/render/${encodeURIComponent(initialStatus.job_id)}/events`);
-      eventSourceRef.current = es;
-
-      es.onmessage = (evt) => {
-        try {
-          const next = JSON.parse(evt.data) as RenderStatus;
-          setRenderStatus(next);
-          if (next.state === "done" || next.state === "cancelled" || next.state === "error") {
-            es.close();
-            eventSourceRef.current = null;
-          }
-        } catch {
-          // ignore parse glitches
-        }
-      };
-
-      es.onerror = () => {
-        es.close();
-        eventSourceRef.current = null;
-      };
+      if (saveChoice.cancelled || !saveChoice.path) return;
+      await api.startRender(renderPayload(chapter, saveChoice.path, autoCast));
+      queue.refresh();
     } catch (err) {
-      setToastError(err instanceof Error ? err.message : "Could not start render");
+      setToastError(message(err, "Could not start render"));
     }
-  }, [
-    aspectRatio,
-    captionSettings,
-    chapterText,
-    chapterTitle,
-    mediaFitMode,
-    mediaItems,
-    mediaTransition,
-    outputQuality,
-    stopVoicePreview,
-    voiceSettings,
-  ]);
+  };
 
-  const handleCancelRender = useCallback(async () => {
-    if (!renderStatus?.job_id) return;
+  const handleRenderChapters = async (ids: string[]) => {
+    setToastError(null);
+    setPreparingBatch(true);
     try {
-      await api.cancelRender(renderStatus.job_id);
-    } catch {
-      // ignore
+      const folder = await api.pickFolderDialog();
+      if (folder.cancelled || !folder.path) return;
+      let cast = autoCast;
+      for (const id of ids) {
+        const index = chapters.findIndex((c) => c.id === id);
+        const c = chapters[index];
+        // Settle the cast in reading order, so nobody changes voice between chapters
+        const res = await api.buildScript({
+          text: c.text,
+          narrator_voice: voiceSettings.voice,
+          source_preference: voiceSourceOf(voiceSettings.voice),
+          previous: c.script,
+        });
+        cast = extendAutoCast(cast, res.characters, voices, voiceSettings.voice);
+        const name = (c.title.trim() || "Chapter").replace(/[<>:"/\\|?*\u0000-\u001f]/g, " ").replace(/\s+/g, " ").slice(0, 80);
+        const file = `${folder.path.replace(/[\\/]+$/, "")}\\${String(index + 1).padStart(2, "0")} - ${name.replace(/[. ]+$/, "")}.mp4`;
+        await api.startRender({ ...renderPayload({ ...c, script: res.lines }, file, cast), avoid_overwrite: true });
+        queue.refresh();
+      }
+      setAutoCast(cast);
+    } catch (err) {
+      setToastError(message(err, "Could not queue the chapters"));
+    } finally {
+      setPreparingBatch(false);
     }
-  }, [renderStatus?.job_id]);
+  };
 
   const voiceShortLabel = useMemo(() => {
     const found = voices.find((v) => v.short_name === voiceSettings.voice);
     if (found) {
       const base = found.display_name.split("—")[0].trim();
-      return found.source === "local" ? `${base} (Local)` : `${base} Neural`;
+      return found.source === "local" ? `${base} (Local)` : found.source === "expressive" ? base : `${base} Neural`;
     }
-    if (voiceSettings.voice.startsWith("local:")) {
-      const slug = voiceSettings.voice.split(":").pop() || "Local";
-      return `${slug} (Local)`;
+    if (voiceSourceOf(voiceSettings.voice) !== "online") {
+      return voiceSettings.voice.split(":").pop() || "Voice";
     }
     const fallback = voiceSettings.voice.split("-").pop()?.replace("Neural", "") || "Brian";
     return `${fallback} Neural`;
@@ -641,12 +1083,28 @@ export default function App() {
     ? "FFmpeg not detected in c:\\Notcher\\bin"
     : null;
 
+  const speakers = [...new Set([...characters.map((c) => c.name), ...profiles.map((p) => p.name)])];
+  const narrationDone = narration?.status.state === "done";
+  const shownScript = chapterText.trim() ? script : [];
+
   return (
     <div className="h-screen w-screen bg-[#0E0E10] text-zinc-50 flex flex-col overflow-hidden">
-      <TopBar />
+      <TopBar>
+        <ProjectMenu
+          current={project}
+          projects={projects}
+          saveState={saveState}
+          busy={projectBusy || locked || preparingBatch}
+          onOpen={(id) => switchProject(async () => openProject(await api.loadProject(id)))}
+          onCreate={() => switchProject(() => createProject("Untitled novel", [newChapter()]))}
+          onRename={(name) => project && setProject({ ...project, name })}
+          onDelete={handleDeleteProject}
+          onImport={handleImportBook}
+        />
+      </TopBar>
 
       {toastError && (
-        <div className="mx-6 mt-3 px-3.5 py-2 rounded-xl bg-rose-500/12 border border-rose-500/30 text-xs text-rose-200 flex items-center justify-between shrink-0">
+        <div role="alert" className="mx-6 mt-3 px-3.5 py-2 rounded-xl bg-rose-500/12 border border-rose-500/30 text-xs text-rose-200 flex items-center justify-between shrink-0">
           <span>{toastError}</span>
           <button
             type="button"
@@ -663,6 +1121,12 @@ export default function App() {
         {/* Left Column */}
         <div className="col-span-5 min-h-0 flex flex-col gap-3">
           <ChapterEditor
+            chapters={chapters}
+            chapterId={chapter.id}
+            locked={locked || projectBusy}
+            onSelectChapter={selectChapter}
+            onAddChapter={handleAddChapter}
+            onDeleteChapter={handleDeleteChapter}
             title={chapterTitle}
             text={chapterText}
             speed={voiceSettings.speed}
@@ -671,24 +1135,17 @@ export default function App() {
             onChange={setChapterText}
           />
 
-          {/* 4-Tab Control Card (Voice | Captions | Background | AI Studio) */}
+          {/* Control Card */}
           <section className="shrink-0 bg-[#18181B] border border-zinc-800/90 rounded-2xl overflow-hidden flex flex-col">
-            <div className="grid grid-cols-4 border-b border-zinc-800/90 px-2">
-              {(
-                [
-                  { id: "voice", label: "Voice" },
-                  { id: "captions", label: "Captions" },
-                  { id: "background", label: "Background" },
-                  { id: "ai", label: "AI Studio" },
-                ] as { id: ControlTab; label: string }[]
-              ).map((tab) => {
+            <div className="flex border-b border-zinc-800/90 px-1.5">
+              {TABS.map((tab) => {
                 const active = activeTab === tab.id;
                 return (
                   <button
                     key={tab.id}
                     type="button"
                     onClick={() => setActiveTab(tab.id)}
-                    className={`relative py-2.5 text-[13px] font-medium transition-colors cursor-pointer ${
+                    className={`relative flex-auto px-1 py-2.5 text-[12.5px] font-medium whitespace-nowrap transition-colors cursor-pointer ${
                       active ? "text-amber-400" : "text-zinc-400 hover:text-zinc-200"
                     }`}
                   >
@@ -700,20 +1157,36 @@ export default function App() {
                         </span>
                       )}
                     </span>
-                    {active && (
-                      <span className="absolute left-3 right-3 bottom-0 h-[2px] rounded-full bg-amber-500" />
-                    )}
+                    {active && <span className="absolute left-2 right-2 bottom-0 h-[2px] rounded-full bg-amber-500" />}
                   </button>
                 );
               })}
             </div>
 
             <div className="p-3.5">
-              {activeTab === "captions" && (
-                <CaptionsTab
-                  settings={captionSettings}
-                  detectedLang={detectedLang}
-                  onChange={setCaptionSettings}
+              {activeTab === "script" && (
+                <ScriptTab
+                  lines={shownScript}
+                  speakers={speakers}
+                  colors={colors}
+                  sfx={sounds.sfx}
+                  directing={directing}
+                  aiReady={aiSettings.enabled && aiSettings.text_provider !== "builtin"}
+                  note={scriptNote}
+                  activeLineId={activeLineId}
+                  audio={lineAudio}
+                  canRetake={(line) => isExpressiveVoice(voiceForLine(line))}
+                  canSeek={narrationDone && !narrationStale}
+                  onDirect={handleDirectScript}
+                  onChangeLine={updateLine}
+                  onResetLine={resetLine}
+                  onPlayLine={(line) =>
+                    playClip(line.id, () => api.previewLine(line, effectiveVoice, voiceForLine(line)))
+                  }
+                  onSeek={(lineId) => {
+                    stopAudio();
+                    setSeekRequest({ lineId });
+                  }}
                 />
               )}
               {activeTab === "voice" && (
@@ -721,13 +1194,53 @@ export default function App() {
                   voices={voices}
                   loadingVoices={loadingVoices}
                   detectedLang={detectedLang}
-                  detectedCharacters={detectedCharacters}
                   hasText={chapterText.trim().length > 0}
                   settings={voiceSettings}
                   previewState={previewVoiceState}
+                  engines={engines}
+                  onSaveEngines={async (next) => {
+                    try {
+                      await api.saveConfig({ tts_engines: next });
+                      setEngines(next);
+                      await refreshVoices();
+                    } catch (err) {
+                      setToastError(message(err, "Could not save the voice connection"));
+                    }
+                  }}
                   onChange={setVoiceSettings}
-                  onTogglePreview={handleToggleVoicePreview}
+                  onTogglePreview={previewVoice}
                   onRefreshVoices={refreshVoices}
+                />
+              )}
+              {activeTab === "cast" && (
+                <CastTab
+                  characters={characters}
+                  profiles={profiles}
+                  colors={colors}
+                  voices={voices}
+                  settings={voiceSettings}
+                  castVoices={effectiveVoice.character_voices ?? {}}
+                  previewLoading={lineAudio?.state === "loading"}
+                  portraitBusy={portraitBusy}
+                  aiEnabled={aiSettings.enabled}
+                  onChangeSettings={setVoiceSettings}
+                  onChangeProfile={updateProfile}
+                  onRemoveProfile={(name) => setProfiles((prev) => prev.filter((p) => p.name !== name))}
+                  onRecast={() => setAutoCast(extendAutoCast({}, characters, voices, voiceSettings.voice))}
+                  onPreview={previewVoice}
+                  onMakePortrait={handleMakePortrait}
+                  onPickPortrait={handlePickPortrait}
+                />
+              )}
+              {activeTab === "captions" && (
+                <CaptionsTab
+                  settings={captionSettings}
+                  detectedLang={detectedLang}
+                  onChange={setCaptionSettings}
+                  savedStyles={captionStyles}
+                  onChangeSavedStyles={setCaptionStyles}
+                  exportOptions={exportOptions}
+                  onChangeExport={setExportOptions}
                 />
               )}
               {activeTab === "background" && (
@@ -739,6 +1252,8 @@ export default function App() {
                   outputQuality={outputQuality}
                   aspectRatio={aspectRatio}
                   estimatedAudioSec={estimatedAudioSec}
+                  syncScenes={syncScenes}
+                  onChangeSync={setSyncScenes}
                   pickingMedia={pickingMedia}
                   onSelectMedia={setSelectedMediaId}
                   onPickMedia={handlePickMedia}
@@ -750,6 +1265,17 @@ export default function App() {
                   onChangeTransition={setMediaTransition}
                   onChangeQuality={setOutputQuality}
                   onChangeAspect={setAspectRatio}
+                />
+              )}
+              {activeTab === "music" && (
+                <MusicTab
+                  music={music}
+                  builtin={sounds.music}
+                  sfxCount={shownScript.filter((l) => l.sfx).length}
+                  exportOptions={exportOptions}
+                  onChange={setMusic}
+                  onChangeExport={setExportOptions}
+                  onError={setToastError}
                 />
               )}
               {activeTab === "ai" && (
@@ -767,7 +1293,9 @@ export default function App() {
                   onPlanScenes={handlePlanAIScenes}
                   onGenerateOne={handleGenerateSingleScene}
                   onGenerateAll={handleGenerateAllScenes}
-                  onStopGeneration={handleStopAIGeneration}
+                  onStopGeneration={() => {
+                    aiCancelRef.current = true;
+                  }}
                   onApplyScenesToTimeline={handleApplyAIScenesToTimeline}
                   onError={setToastError}
                 />
@@ -796,16 +1324,30 @@ export default function App() {
             onSelectMedia={setSelectedMediaId}
             onPickMedia={handlePickMedia}
             onDropMedia={handleDropMedia}
-            onToggleVoicePreview={() => handleToggleVoicePreview()}
+            onToggleVoicePreview={() => previewVoice()}
+            script={shownScript}
+            colors={colors}
+            syncScenes={syncScenes}
+            showCaptions={exportOptions.burn_captions}
+            narration={narration?.status ?? null}
+            narrationStale={narrationStale}
+            seekRequest={seekRequest}
+            onNarrate={handleNarrate}
+            onCancelNarration={handleCancelNarration}
+            onActiveLine={setActiveLineId}
           />
 
           <ExportDock
             health={health}
             canRender={canRender}
             missingReason={missingReason}
-            renderStatus={renderStatus}
+            jobs={queue.jobs}
+            chapters={chapters}
+            preparingBatch={preparingBatch}
             onStartRender={handleStartRender}
-            onCancelRender={handleCancelRender}
+            onRenderChapters={handleRenderChapters}
+            onCancelRender={queue.cancel}
+            onClearFinished={queue.clearFinished}
             onOpenOutputFile={(p) => api.openFile(p)}
             onOpenOutputFolder={(p) => api.openFolder(p)}
           />

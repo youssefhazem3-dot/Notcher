@@ -1,5 +1,5 @@
 import { Copy, Minus, Square, X } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 
 interface WebViewBridge {
   postMessage: (message: string) => void;
@@ -12,7 +12,7 @@ function getWebViewBridge(): WebViewBridge | null {
   return w.chrome?.webview ?? null;
 }
 
-export function TopBar() {
+export function TopBar({ children }: { children?: ReactNode }) {
   const [isMaximized, setIsMaximized] = useState(false);
   const bridge = getWebViewBridge();
 
@@ -29,7 +29,7 @@ export function TopBar() {
 
   const handleDragStart = (e: React.MouseEvent<HTMLDivElement>) => {
     if (!bridge || e.button !== 0) return;
-    if ((e.target as HTMLElement).closest("button")) return;
+    if ((e.target as HTMLElement).closest("button, [data-nodrag]")) return;
     if (e.detail === 2) {
       bridge.postMessage("window:maximize");
       return;
@@ -43,6 +43,7 @@ export function TopBar() {
       className="h-12 shrink-0 pl-5 pr-3 border-b border-zinc-800/90 bg-[#0E0E10] flex items-center justify-between select-none"
     >
       {/* Big Notcher Icon + Big Wordmark */}
+      <div className="flex items-center gap-5">
       <div className="flex items-center gap-3 pointer-events-none">
         <div className="w-8 h-8 rounded-lg bg-amber-500 flex items-center justify-center shadow-[0_0_20px_rgba(245,158,11,0.22)]">
           <svg viewBox="0 0 24 24" className="w-5 h-5" fill="none">
@@ -62,6 +63,8 @@ export function TopBar() {
         <span className="text-[19px] font-semibold tracking-tight text-zinc-50">
           Notcher
         </span>
+      </div>
+      {children}
       </div>
 
       {/* Clean Window Controls (Minimize / Maximize / Close) */}

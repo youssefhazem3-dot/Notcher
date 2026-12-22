@@ -17,8 +17,9 @@ from backend.models import (
     PlanScenesResponse,
 )
 from backend.services.ai_providers import discover_models, generate_image_file
-from backend.services.ai_scenes import plan_scenes_for_chapter
-from backend.services.video_probe import probe_video_info
+from backend.services.ai_scenes import plan_scenes_for_chapter, with_character_looks
+from backend.services.projects import media_dir
+from backend.services.video_probe import is_image_path, probe_video_info
 
 router = APIRouter(prefix="/ai", tags=["ai"])
 
@@ -52,6 +53,8 @@ async def ai_plan_scenes(req: PlanScenesRequest) -> PlanScenesResponse:
             estimated_duration_sec=req.estimated_duration_sec,
             aspect_ratio=req.aspect_ratio,
             ai=req.ai,
+            characters=req.characters,
+            script=req.script,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
@@ -65,14 +68,20 @@ async def ai_generate_scene_image(req: GenerateSceneImageRequest) -> GenerateSce
         raise HTTPException(status_code=400, detail="AI features are disabled. Enable AI Features in the AI Studio tab to generate images.")
     try:
         safe_id = "".join(ch for ch in req.scene_id if ch.isalnum() or ch in "-_")[:24] or "scene"
-        out_path = GENERATED_SCENES_DIR / f"{safe_id}_{uuid.uuid4().hex[:6]}.png"
-        seed = random.randint(1, 999_999)
+        folder = media_dir(req.project_id, "images", GENERATED_SCENES_DIR)
+        out_path = folder / f"{safe_id}_{uuid.uuid4().hex[:6]}.png"
+        seed = req.seed or random.randint(1, 999_999)
+        references = [
+            Path(c.reference_image) for c in req.characters
+            if c.reference_image and is_image_path(Path(c.reference_image)) and Path(c.reference_image).is_file()
+        ]
         saved_path, provider_used = await generate_image_file(
-            prompt=req.prompt,
+            prompt=with_character_looks(req.prompt, req.characters),
             aspect_ratio=req.aspect_ratio,
             ai=req.ai,
             dest_path=out_path,
             seed=seed,
+            references=references,
         )
         info = await asyncio.to_thread(probe_video_info, str(saved_path))
         return GenerateSceneImageResponse(

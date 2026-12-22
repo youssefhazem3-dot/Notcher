@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -75,7 +76,9 @@ def group_words_into_batches(
     words: list[WordTiming],
     words_per_chunk: int,
     preset: str,
+    split_voices: bool = False,
 ) -> list[CaptionBatch]:
+    """Group words into on-screen chunks. `split_voices` keeps each speaker and emotion apart."""
     if not words:
         return []
 
@@ -109,6 +112,8 @@ def group_words_into_batches(
     for idx, w in enumerate(words):
         # Never mix two different paragraphs in the same caption batch
         if buf and w.paragraph_id != buf[-1].paragraph_id:
+            flush_batch()
+        elif buf and split_voices and (w.speaker, w.emotion) != (buf[-1].speaker, buf[-1].emotion):
             flush_batch()
 
         buf.append(w)
@@ -199,6 +204,42 @@ def _wrap_tokens(tokens: list[str], max_chars_per_line: int) -> list[list[int]]:
     return lines
 
 
+# Louder feelings get bigger letters, quieter ones get smaller, slanted letters
+_EMOTION_LOOK: dict[str, tuple[int, bool]] = {
+    "shouting": (122, False), "angry": (112, False), "excited": (108, False), "fearful": (104, True),
+    "whispering": (84, True), "sad": (94, True), "somber": (94, True), "tender": (96, True),
+}
+
+
+def speaker_color(speaker: str | None, settings: CaptionSettings) -> str | None:
+    if not settings.speaker_colors or not speaker:
+        return None
+    wanted = speaker.strip().lower()
+    for name, color in settings.speaker_color_map.items():
+        if name.strip().lower() == wanted and re.fullmatch(r"#[0-9A-Fa-f]{6}", color or ""):
+            return color
+    # The app sends a color for everyone it knows; this covers names it has not met
+    palette = ("#7DD3FC", "#FDA4AF", "#86EFAC", "#D8B4FE", "#FDBA74", "#5EEAD4", "#F0ABFC", "#BEF264")
+    return palette[sum(ord(c) for c in wanted) % len(palette)]
+
+
+def _entrance_tags(animation: str, cx: int, cy: int, font_px: int, scale: int) -> tuple[str, str]:
+    """(position tag, extra tags) for the first moment a caption chunk is on screen."""
+    still = f"\\an5\\pos({cx},{cy})"
+    if animation == "fade":
+        return still, "\\fad(140,0)"
+    if animation == "slide_up":
+        return f"\\an5\\move({cx},{cy + int(font_px * 0.7)},{cx},{cy},0,150)", "\\fad(110,0)"
+    small, big = int(scale * 0.7), int(scale * 1.14)
+    if animation == "pop":
+        return still, f"\\fscx{small}\\fscy{small}\\t(0,120,\\fscx{scale}\\fscy{scale})"
+    if animation == "bounce":
+        return still, (
+            f"\\fscx{small}\\fscy{small}\\t(0,110,\\fscx{big}\\fscy{big})\\t(110,220,\\fscx{scale}\\fscy{scale})"
+        )
+    return still, ""
+
+
 def generate_ass_subtitles(
     words: list[WordTiming],
     video: VideoInfo,
@@ -274,35 +315,59 @@ Style: Default,{resolved_font},{font_px},{primary_ass},{highlight_ass},{outline_
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 """
 
-    batches = group_words_into_batches(words, settings.words_per_chunk, settings.preset)
-    pos_tag = f"\\an5\\pos({cx},{cy})"
+    batches = group_words_into_batches(
+        words, settings.words_per_chunk, settings.preset,
+        split_voices=settings.speaker_colors or settings.emotion_styles,
+    )
     events: list[str] = []
+    clean_fade = "\\fad(60,60)"
     # RLE + PDF enforce strict Right-to-Left paragraph direction in libass/FriBidi
     rle = "\u202B" if lang.rtl else ""
     pdf = "\u202C" if lang.rtl else ""
     apply_upper = settings.uppercase and not lang.rtl and lang.script == "latin"
 
+    base_ass = primary_ass
     for batch in batches:
+        lead = next((w for w in batch.words if not w.silent_label), batch.words[0])
+        scale, italic = _EMOTION_LOOK.get(lead.emotion, (100, False)) if settings.emotion_styles else (100, False)
+        color = speaker_color(lead.speaker, settings)
+        primary_ass = hex_to_ass_color(color) if color else base_ass
+        look = (
+            (f"\\c{primary_ass}" if color else "")
+            + (f"\\fscx{scale}\\fscy{scale}" if scale != 100 else "")
+            + ("\\i1" if italic else "")
+        )
+        settled = f"\\an5\\pos({cx},{cy}){look}"
+        pos_enter, enter = _entrance_tags(settings.animation, cx, cy, font_px, scale)
+        entering = f"{pos_enter}{look}{enter}"
+        batch_upper = apply_upper or (
+            settings.emotion_styles and lead.emotion == "shouting" and not lang.rtl and lang.script == "latin"
+        )
         raw_tokens = [
-            (w.text.strip().upper() if apply_upper else w.text.strip())
+            (w.text.strip().upper() if batch_upper else w.text.strip())
             for w in batch.words
         ]
         escaped_tokens = [escape_ass_text(t) for t in raw_tokens]
-        line_groups = _wrap_tokens(raw_tokens, max_chars_per_line)
+        line_groups = _wrap_tokens(raw_tokens, max(8, int(max_chars_per_line * 100 / max(scale, 100))))
 
-        if settings.preset == "clean_batch":
+        reveal = settings.animation == "reveal"
+        if settings.preset == "clean_batch" and not reveal:
             rendered_lines = [f"{rle}{' '.join(escaped_tokens[i] for i in line)}{pdf}" for line in line_groups]
             body = r"\N".join(rendered_lines)
             start_ts = format_ass_timestamp(batch.start)
             end_ts = format_ass_timestamp(max(batch.end, batch.start + 0.06))
-            events.append(f"Dialogue: 0,{start_ts},{end_ts},Default,,0,0,0,,{{{pos_tag}\\fad(60,60)}}{body}")
+            events.append(f"Dialogue: 0,{start_ts},{end_ts},Default,,0,0,0,,{{{entering if enter else settled + clean_fade}}}{body}")
         else:
             use_pop = settings.preset == "karaoke" and not settings.backdrop and not lang.rtl
+            active_ass = primary_ass if settings.preset == "clean_batch" else highlight_ass
+            grown = int(round(scale * 1.06))
             spoken_indices = [i for i, w in enumerate(batch.words) if not w.silent_label]
             if not spoken_indices:
                 spoken_indices = list(range(len(batch.words)))
 
             for pos_idx, active_idx in enumerate(spoken_indices):
+                # The entrance animates the whole chunk, so the per-word pop waits its turn
+                arriving = pos_idx == 0 and bool(enter)
                 word = batch.words[active_idx]
                 ev_start = word.start if pos_idx > 0 else batch.start
                 if pos_idx + 1 < len(spoken_indices):
@@ -324,23 +389,31 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                             runs: list[str] = []
                             if after_ids:
                                 after_txt = " ".join(escaped_tokens[i] for i in after_ids)
-                                runs.append(f"{rle}{after_txt}{pdf}")
-                            runs.append(f"{{\\c{highlight_ass}}}{rle}{escaped_tokens[active_idx]}{pdf}{{\\c{primary_ass}}}")
+                                hidden = ("{\\alpha&HFF&}", "{\\alpha&H00&}") if reveal else ("", "")
+                                runs.append(f"{hidden[0]}{rle}{after_txt}{pdf}{hidden[1]}")
+                            runs.append(f"{{\\c{active_ass}}}{rle}{escaped_tokens[active_idx]}{pdf}{{\\c{primary_ass}}}")
                             if before_ids:
                                 before_txt = " ".join(escaped_tokens[i] for i in before_ids)
                                 runs.append(f"{rle}{before_txt}{pdf}")
                             rendered_lines.append(" ".join(runs))
                         else:
-                            rendered_lines.append(f"{rle}{' '.join(escaped_tokens[i] for i in line)}{pdf}")
+                            plain = f"{rle}{' '.join(escaped_tokens[i] for i in line)}{pdf}"
+                            waiting = reveal and line[0] > active_idx
+                            rendered_lines.append(f"{{\\alpha&HFF&}}{plain}{{\\alpha&H00&}}" if waiting else plain)
                     else:
                         parts: list[str] = []
                         for i in line:
                             tok = escaped_tokens[i]
                             if i == active_idx:
-                                if use_pop:
-                                    parts.append(f"{{\\c{highlight_ass}\\fscx106\\fscy106}}{tok}{{\\c{primary_ass}\\fscx100\\fscy100}}")
+                                if use_pop and not arriving:
+                                    parts.append(
+                                        f"{{\\c{active_ass}\\fscx{grown}\\fscy{grown}}}{tok}"
+                                        f"{{\\c{primary_ass}\\fscx{scale}\\fscy{scale}}}"
+                                    )
                                 else:
-                                    parts.append(f"{{\\c{highlight_ass}}}{tok}{{\\c{primary_ass}}}")
+                                    parts.append(f"{{\\c{active_ass}}}{tok}{{\\c{primary_ass}}}")
+                            elif reveal and i > active_idx:
+                                parts.append(f"{{\\alpha&HFF&}}{tok}{{\\alpha&H00&}}")
                             else:
                                 parts.append(tok)
                         rendered_lines.append(" ".join(parts))
@@ -348,7 +421,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                 body = r"\N".join(rendered_lines)
                 start_ts = format_ass_timestamp(ev_start)
                 end_ts = format_ass_timestamp(ev_end)
-                events.append(f"Dialogue: 0,{start_ts},{end_ts},Default,,0,0,0,,{{{pos_tag}}}{body}")
+                events.append(f"Dialogue: 0,{start_ts},{end_ts},Default,,0,0,0,,{{{entering if arriving else settled}}}{body}")
 
     return header + "\n".join(events) + "\n"
 
@@ -372,3 +445,26 @@ def write_ass_file(
     )
     dest_path.write_text(content, encoding="utf-8-sig")
     return dest_path
+
+
+def _clock(seconds: float, separator: str) -> str:
+    ms = max(0, int(round(seconds * 1000)))
+    return f"{ms // 3600000:02d}:{ms // 60000 % 60:02d}:{ms // 1000 % 60:02d}{separator}{ms % 1000:03d}"
+
+
+def write_subtitle_files(words: list[WordTiming], settings: CaptionSettings, video_path: Path) -> list[Path]:
+    """Save .srt and .vtt files beside the video, in comfortable reading-length lines."""
+    batches = group_words_into_batches(words, max(8, settings.words_per_chunk), "reading_block")
+    texts = [" ".join(w.text.strip() for w in b.words) for b in batches]
+    srt = "\n".join(
+        f"{i}\n{_clock(b.start, ',')} --> {_clock(b.end, ',')}\n{text}\n"
+        for i, (b, text) in enumerate(zip(batches, texts), 1)
+    )
+    escaped = [t.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;") for t in texts]
+    vtt = "WEBVTT\n\n" + "\n".join(
+        f"{_clock(b.start, '.')} --> {_clock(b.end, '.')}\n{text}\n" for b, text in zip(batches, escaped)
+    )
+    paths = [video_path.with_suffix(".srt"), video_path.with_suffix(".vtt")]
+    for path, content in zip(paths, (srt, vtt)):
+        path.write_text(content, encoding="utf-8")
+    return paths

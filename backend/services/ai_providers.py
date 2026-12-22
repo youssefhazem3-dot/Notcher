@@ -462,6 +462,8 @@ async def call_text_brain(
             "model": ai.text_model,
             "stream": False,
             "format": "json",
+            # Ollama otherwise trims long chapters to a small default window
+            "options": {"num_ctx": 16384 if len(system_prompt) + len(user_prompt) > 24000 else 8192},
             "messages": [
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_prompt},
@@ -545,6 +547,18 @@ def _save_verified_png(raw_bytes: bytes, dest_path: Path) -> Path:
     return dest_path
 
 
+def _reference_png(path: Path) -> bytes:
+    with Image.open(path) as im:
+        rgb = im.convert("RGB")
+        rgb.thumbnail((1024, 1024))
+        out = io.BytesIO()
+        rgb.save(out, format="PNG")
+    return out.getvalue()
+
+
+_REFERENCE_NOTE = "Keep each character's face, hair and outfit exactly as in the attached reference images. "
+
+
 def _has_cloudflare_creds(ai: AISettings) -> bool:
     return bool((ai.cf_account_id or "").strip() and (ai.cf_api_token or "").strip())
 
@@ -581,7 +595,7 @@ async def _generate_pollinations_image(
     if model not in ("flux", "flux-anime", "flux-realism", "flux-3d", "turbo"):
         model = "flux"
     w, h = aspect_to_image_size(aspect_ratio)
-    encoded = urllib.parse.quote(prompt[:900], safe="")
+    encoded = urllib.parse.quote(prompt[:1500], safe="")
     pol_key = _get_pollinations_key(ai)
 
     if pol_key:
@@ -659,12 +673,12 @@ async def _generate_cloudflare_image(
     }
 
     if "flux" in cf_model.lower():
-        payload = {"prompt": prompt[:950], "steps": 4}
+        payload = {"prompt": prompt[:2000], "steps": 4}
     else:
         # SDXL / SDXL-Lightning accept explicit width/height (multiples of 64, <=1024)
         cf_w = max(512, min(1024, (w // 64) * 64))
         cf_h = max(512, min(1024, (h // 64) * 64))
-        payload = {"prompt": prompt[:950], "width": cf_w, "height": cf_h}
+        payload = {"prompt": prompt[:2000], "width": cf_w, "height": cf_h}
 
     try:
         async with httpx.AsyncClient(timeout=90.0) as client:
@@ -765,8 +779,13 @@ async def generate_image_file(
     ai: AISettings,
     dest_path: Path,
     seed: int = 42,
+    references: list[Path] | None = None,
 ) -> tuple[Path, str]:
-    """Generate a single scene image using the configured image-capable provider."""
+    """
+    Generate a single scene image using the configured image-capable provider.
+    Gemini image and GPT Image models also look at the characters' reference portraits.
+    """
+    portraits = [_reference_png(p) for p in (references or [])[:3]]
     validate_model_for_role(ai.image_provider, ai.image_model, "image")
     w, h = aspect_to_image_size(aspect_ratio)
 
@@ -802,7 +821,10 @@ async def generate_image_file(
         else:
             url = f"https://generativelanguage.googleapis.com/v1beta/models/{ai.image_model}:generateContent"
             payload = {
-                "contents": [{"parts": [{"text": f"Generate a high-quality illustration ({w}x{h}): {prompt}"}]}],
+                "contents": [{"parts": [
+                    {"text": f"{_REFERENCE_NOTE if portraits else ''}Generate a high-quality illustration ({w}x{h}): {prompt}"},
+                    *({"inlineData": {"mimeType": "image/png", "data": base64.b64encode(p).decode()}} for p in portraits),
+                ]}],
                 "generationConfig": {"responseModalities": ["IMAGE", "TEXT"]},
             }
             async with httpx.AsyncClient(timeout=90.0) as client:
@@ -832,7 +854,15 @@ async def generate_image_file(
         if "dall-e" in ai.image_model.lower():
             payload["response_format"] = "b64_json"
         async with httpx.AsyncClient(timeout=90.0) as client:
-            res = await client.post(f"{url}/images/generations", headers=headers, json=payload)
+            if portraits and "gpt-image" in ai.image_model.lower():
+                res = await client.post(
+                    f"{url}/images/edits",
+                    headers={k: v for k, v in headers.items() if k != "Content-Type"},
+                    data={**payload, "n": "1", "prompt": _REFERENCE_NOTE + prompt},
+                    files=[("image[]", (f"ref{i}.png", p, "image/png")) for i, p in enumerate(portraits)],
+                )
+            else:
+                res = await client.post(f"{url}/images/generations", headers=headers, json=payload)
             _raise_friendly_http_error(res, "OpenAI Image API")
             items = res.json().get("data") or []
             if not items:

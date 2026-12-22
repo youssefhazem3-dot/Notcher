@@ -7,7 +7,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from fastapi import APIRouter, File, HTTPException, Query, Request, Response, UploadFile
+from fastapi import APIRouter, File, Form, HTTPException, Query, Request, Response, UploadFile
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
@@ -15,6 +15,7 @@ from PIL import Image, ImageOps
 
 from backend.models import VideoInfo
 from backend.services.ffmpeg_locator import SUBPROCESS_NO_WINDOW, find_ffmpeg
+from backend.services.projects import media_dir
 from backend.services.video_probe import is_image_path, probe_video_info
 
 router = APIRouter(prefix="/media", tags=["media"])
@@ -40,15 +41,15 @@ async def probe_media(req: ProbeRequest) -> VideoInfo:
 
 
 @router.post("/upload", response_model=VideoInfo)
-async def upload_media(file: UploadFile = File(...)) -> VideoInfo:
+async def upload_media(file: UploadFile = File(...), project_id: str = Form("")) -> VideoInfo:
     """Drag-and-drop fallback when user drops a video or image directly onto the preview stage."""
     orig_name = Path(file.filename or "background.mp4").name
     data = await file.read()
     digest = hashlib.md5(data).hexdigest()[:8]
     stem = Path(orig_name).stem[:64] or "media"
     suffix = Path(orig_name).suffix or ".mp4"
-    dest = UPLOAD_CACHE_DIR / f"{stem}_{digest}{suffix}"
     try:
+        dest = media_dir(project_id, "media", UPLOAD_CACHE_DIR) / f"{stem}_{digest}{suffix}"
         dest.write_bytes(data)
         info = await asyncio.to_thread(probe_video_info, str(dest))
         return info.model_copy(update={"filename": orig_name})

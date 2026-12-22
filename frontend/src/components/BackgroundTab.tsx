@@ -11,6 +11,7 @@ import {
   VolumeX,
 } from "lucide-react";
 import { useMemo } from "react";
+import { canSync } from "../utils/story";
 import { api } from "../api";
 import type {
   AspectPreset,
@@ -33,6 +34,8 @@ interface BackgroundTabProps {
   outputQuality: OutputQuality;
   aspectRatio: AspectPreset;
   estimatedAudioSec: number;
+  syncScenes: boolean;
+  onChangeSync: (v: boolean) => void;
   pickingMedia: boolean;
   onSelectMedia: (id: string) => void;
   onPickMedia: () => void;
@@ -76,6 +79,8 @@ export function BackgroundTab({
   outputQuality,
   aspectRatio,
   estimatedAudioSec,
+  syncScenes,
+  onChangeSync,
   pickingMedia,
   onSelectMedia,
   onPickMedia,
@@ -95,15 +100,17 @@ export function BackgroundTab({
     [mediaItems, mediaTransition]
   );
 
+  const synced = syncScenes && canSync(mediaItems);
   const syncHint = useMemo(() => {
     if (mediaItems.length === 0 || estimatedAudioSec <= 0) return null;
+    if (synced) return "Pictures change with the narration";
     if (totalDuration > estimatedAudioSec + 0.5) {
       return "Cuts cleanly when narration ends";
     }
     if (mediaFitMode === "stretch") return "Stretches images to match narration";
     if (mediaFitMode === "hold_last") return "Holds final visual until narration ends";
     return "Loops sequence to match narration";
-  }, [mediaItems.length, estimatedAudioSec, totalDuration, mediaFitMode]);
+  }, [mediaItems.length, estimatedAudioSec, totalDuration, mediaFitMode, synced]);
 
   return (
     <div className="flex flex-col gap-2.5 max-h-[296px] overflow-y-auto pr-1">
@@ -141,6 +148,18 @@ export function BackgroundTab({
           </button>
         )}
       </div>
+
+      {canSync(mediaItems) && (
+        <label className="flex items-center gap-2 text-[11.5px] text-zinc-300 cursor-pointer">
+          <input
+            type="checkbox"
+            checked={syncScenes}
+            onChange={(e) => onChangeSync(e.target.checked)}
+            className="accent-amber-500"
+          />
+          Change pictures exactly when their part is read (ignores the durations below)
+        </label>
+      )}
 
       {/* Mini Timeline Sequence Editor */}
       {mediaItems.length > 0 && (

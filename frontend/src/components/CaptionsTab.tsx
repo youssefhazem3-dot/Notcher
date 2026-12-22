@@ -1,13 +1,28 @@
-import { Minus, Plus } from "lucide-react";
+import { Minus, Plus, X } from "lucide-react";
+import { useState } from "react";
 import type { DetectedLanguage } from "../language";
-import type { CaptionPreset, CaptionSettings } from "../types";
+import type { CaptionAnimation, CaptionPreset, CaptionPresetEntry, CaptionSettings, ExportOptions } from "../types";
 import { CAPTION_FONTS } from "../utils/media";
+import { Chip, fieldClass, smallButtonClass } from "./ui";
 
 interface CaptionsTabProps {
   settings: CaptionSettings;
   detectedLang: DetectedLanguage;
   onChange: (next: CaptionSettings) => void;
+  savedStyles: CaptionPresetEntry[];
+  onChangeSavedStyles: (next: CaptionPresetEntry[]) => void;
+  exportOptions: ExportOptions;
+  onChangeExport: (next: ExportOptions) => void;
 }
+
+const ANIMATIONS: { id: CaptionAnimation; label: string }[] = [
+  { id: "none", label: "None" },
+  { id: "fade", label: "Fade in" },
+  { id: "pop", label: "Pop" },
+  { id: "slide_up", label: "Slide up" },
+  { id: "bounce", label: "Bounce" },
+  { id: "reveal", label: "Word by word" },
+];
 
 const PRESETS: { id: CaptionPreset; label: string; defaultWords: number }[] = [
   { id: "karaoke", label: "Karaoke", defaultWords: 4 },
@@ -90,7 +105,17 @@ function ColorSwatchRow({
   );
 }
 
-export function CaptionsTab({ settings, detectedLang, onChange }: CaptionsTabProps) {
+export function CaptionsTab({
+  settings,
+  detectedLang,
+  onChange,
+  savedStyles,
+  onChangeSavedStyles,
+  exportOptions,
+  onChangeExport,
+}: CaptionsTabProps) {
+  const [styleName, setStyleName] = useState("");
+
   const update = (patch: Partial<CaptionSettings>) =>
     onChange({ ...settings, ...patch });
 
@@ -123,6 +148,21 @@ export function CaptionsTab({ settings, detectedLang, onChange }: CaptionsTabPro
             </button>
           );
         })}
+      </div>
+
+      <div className="grid grid-cols-2 gap-1.5 shrink-0">
+        <Chip on={settings.speaker_colors} title="Each character's words get their own color" onClick={() => update({ speaker_colors: !settings.speaker_colors })}>
+          Speaker colors
+        </Chip>
+        <Chip on={settings.emotion_styles} title="Shouts grow, whispers shrink and slant" onClick={() => update({ emotion_styles: !settings.emotion_styles })}>
+          Emotion styles
+        </Chip>
+        <Chip on={exportOptions.burn_captions} title="Draw captions into the video picture" onClick={() => onChangeExport({ ...exportOptions, burn_captions: !exportOptions.burn_captions })}>
+          In video
+        </Chip>
+        <Chip on={exportOptions.export_subtitles} title="Save .srt and .vtt files next to the video" onClick={() => onChangeExport({ ...exportOptions, export_subtitles: !exportOptions.export_subtitles })}>
+          Subtitle files
+        </Chip>
       </div>
 
       {/* Control Rows */}
@@ -177,6 +217,18 @@ export function CaptionsTab({ settings, detectedLang, onChange }: CaptionsTabPro
               Auto-RTL active • Using Cairo bold font for Arabic script
             </div>
           )}
+        </div>
+
+        <div className="py-2 flex items-center justify-between gap-2">
+          <span className="text-zinc-200">Animation</span>
+          <select
+            value={settings.animation}
+            aria-label="Caption animation"
+            onChange={(e) => update({ animation: e.target.value as CaptionAnimation })}
+            className={fieldClass}
+          >
+            {ANIMATIONS.map((a) => <option key={a.id} value={a.id}>{a.label}</option>)}
+          </select>
         </div>
 
         {/* Highlight Color */}
@@ -314,6 +366,43 @@ export function CaptionsTab({ settings, detectedLang, onChange }: CaptionsTabPro
             />
           </div>
         )}
+
+        <div className="py-2 space-y-1.5">
+          <form
+            className="flex items-center gap-1.5"
+            onSubmit={(e) => {
+              e.preventDefault();
+              const name = styleName.trim();
+              if (!name) return;
+              const saved = { ...settings, speaker_color_map: {} };
+              onChangeSavedStyles([...savedStyles.filter((s) => s.name !== name), { name, settings: saved }]);
+              setStyleName("");
+            }}
+          >
+            <span className="text-zinc-200 mr-auto">My styles</span>
+            <input value={styleName} maxLength={40} onChange={(e) => setStyleName(e.target.value)} placeholder="Name this look" aria-label="Style name" className={fieldClass} />
+            <button type="submit" disabled={!styleName.trim()} className={smallButtonClass}>Save</button>
+          </form>
+          {savedStyles.length > 0 && (
+            <div className="flex flex-wrap gap-1">
+              {savedStyles.map((s) => (
+                <span key={s.name} className="h-6 rounded-md bg-zinc-800 text-[11px] text-zinc-200 inline-flex items-center">
+                  <button type="button" onClick={() => onChange({ ...settings, ...s.settings })} className="pl-2 pr-1 h-full hover:text-amber-300 cursor-pointer">
+                    {s.name}
+                  </button>
+                  <button
+                    type="button"
+                    aria-label={`Delete style ${s.name}`}
+                    onClick={() => onChangeSavedStyles(savedStyles.filter((x) => x.name !== s.name))}
+                    className="px-1 h-full text-zinc-500 hover:text-rose-300 cursor-pointer"
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                </span>
+              ))}
+            </div>
+          )}
+        </div>
       </div>
     </div>
   );

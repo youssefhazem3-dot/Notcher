@@ -8,13 +8,16 @@ from typing import Any
 from backend.models import (
     AISettings,
     AspectPreset,
+    CharacterProfile,
     PlanScenesResponse,
     SceneBeatKind,
     ScenePlanItem,
+    ScriptLine,
     VisualStylePreset,
 )
 from backend.services.ai_providers import _QuotaExceededError, call_text_brain
 from backend.services.novel_parser import parse_speaker_prefix
+from backend.services.script import NARRATOR, resolve_script
 from backend.services.tts import _has_speakable_text, _prepare_tts_input, split_into_paragraphs
 
 STYLE_PROMPT_MAP: dict[VisualStylePreset, str] = {
@@ -58,6 +61,20 @@ _DRAMATIC_RE = re.compile(
     r"\b(suddenly|silence fell|froze|gasped|shocked|trembled|tears|realized|revealed|shadow|darkness|truth)\b",
     re.IGNORECASE,
 )
+
+
+def _look_is_described(look: str, prompt: str) -> bool:
+    ignored = {"with", "wearing", "hair", "eyes", "girl", "young", "teenage", "long", "short"}
+    traits = [w for w in re.findall(r"\w{4,}", look.lower()) if w not in ignored][:8]
+    return bool(traits) and sum(w in prompt.lower() for w in traits) >= max(2, len(traits) // 2)
+
+
+def with_character_looks(prompt: str, characters: list[CharacterProfile]) -> str:
+    """Lead with each visible character's saved look, so providers that trim long prompts keep it."""
+    looks = [
+        f"{c.name}: {c.look.strip()}" for c in characters[:3] if c.look.strip() and not _look_is_described(c.look, prompt)
+    ]
+    return f"{'. '.join(looks)}. {prompt}" if looks else prompt
 
 
 def build_style_suffix(preset: VisualStylePreset, custom_style: str) -> str:
@@ -140,6 +157,7 @@ def plan_scenes_offline(
     title: str,
     estimated_duration_sec: float,
     ai: AISettings,
+    script: list[ScriptLine] | None = None,
 ) -> PlanScenesResponse:
     """
     Fast, 100% offline smart Scene Director enforcing anti-spam pacing:
@@ -163,6 +181,10 @@ def plan_scenes_offline(
 
     style_suffix = build_style_suffix(ai.style_preset, ai.custom_style)
     character_sheet = _extract_character_sheet_offline([b[0] for b in blocks])
+    speaker_of: dict[int, str] = {}
+    for line in resolve_script(text, script):
+        if line.speaker and line.speaker != NARRATOR:
+            speaker_of.setdefault(line.paragraph, line.speaker)
 
     def _new_group(beat: SceneBeatKind, p_idx: int, para: str, speaker: str | None, word_count: int) -> dict[str, Any]:
         return {
@@ -198,6 +220,7 @@ def plan_scenes_offline(
     groups: list[dict[str, Any]] = []
     for p_idx, (para, forced_break) in enumerate(blocks):
         beat, speaker, has_shift = _classify_paragraph(para)
+        speaker = speaker or speaker_of.get(p_idx)
         word_count = max(1, len(para.split()))
 
         if not groups or forced_break:
@@ -270,6 +293,7 @@ def plan_scenes_offline(
                 paragraph_start=g["start_p"],
                 paragraph_end=g["end_p"],
                 duration=dur,
+                characters=g["speakers"][:3],
             )
         )
 
@@ -298,13 +322,15 @@ async def plan_scenes_for_chapter(
     estimated_duration_sec: float,
     aspect_ratio: AspectPreset,
     ai: AISettings,
+    characters: list[CharacterProfile] | None = None,
+    script: list[ScriptLine] | None = None,
 ) -> PlanScenesResponse:
     """
     Use the configured Story Brain (connected LLM or Built-in Offline Director) to create
     a smart, paced visual storyboard ready for image generation and Phase 1 timeline export.
     """
     if ai.text_provider == "builtin":
-        return plan_scenes_offline(text, title, estimated_duration_sec, ai)
+        return plan_scenes_offline(text, title, estimated_duration_sec, ai, script)
 
     raw_paras = [p for p in split_into_paragraphs(text) if _has_speakable_text(_prepare_tts_input(p))]
     if not raw_paras:
@@ -350,24 +376,27 @@ async def plan_scenes_for_chapter(
         "6. Never ask for text, captions, logos, speech bubbles, or watermarks in visual_prompt."
     )
 
+    saved_looks = {c.name: c.look.strip() for c in characters or [] if c.look.strip()}
+    known_looks = "\n".join(f"- {name}: {look}" for name, look in saved_looks.items())
     user_prompt = (
         f"Chapter Title: {title or 'Untitled'}\n"
         f"Target Aspect Ratio: {aspect_ratio}\n"
         f"Visual Style to weave into every visual_prompt: {style_suffix}\n\n"
-        f"Paragraphs:\n{numbered}"
+        + (f"ESTABLISHED CHARACTER LOOKS (use these exactly, never change them):\n{known_looks}\n\n" if known_looks else "")
+        + f"Paragraphs:\n{numbered}"
     )
 
     try:
         raw_reply = await call_text_brain(system_prompt, user_prompt, ai)
     except _QuotaExceededError:
-        fallback = plan_scenes_offline(text, title, estimated_duration_sec, ai)
+        fallback = plan_scenes_offline(text, title, estimated_duration_sec, ai, script)
         return fallback.model_copy(
             update={"used_brain": f"Built-in Offline ({ai.text_provider} quota reached)"}
         )
     data = _extract_json_block(raw_reply)
     raw_scenes = data.get("scenes") or []
     if not isinstance(raw_scenes, list) or not raw_scenes:
-        return plan_scenes_offline(text, title, estimated_duration_sec, ai)
+        return plan_scenes_offline(text, title, estimated_duration_sec, ai, script)
 
     char_sheet = str(data.get("character_sheet") or "").strip()
     series_art = str(data.get("series_art_direction") or "").strip()
@@ -377,6 +406,8 @@ async def plan_scenes_for_chapter(
         if isinstance(raw_char_visuals, dict)
         else {}
     )
+    new_looks = {k: v for k, v in char_visuals.items() if k.lower() not in {n.lower() for n in saved_looks}}
+    char_visuals = {**new_looks, **saved_looks}
     if not char_sheet and char_visuals:
         char_sheet = "; ".join(f"{k}: {v}" for k, v in list(char_visuals.items())[:5])
 
@@ -431,14 +462,16 @@ async def plan_scenes_for_chapter(
                 paragraph_start=p_start,
                 paragraph_end=p_end,
                 duration=dur,
+                characters=[str(c).strip() for c in scene_chars[:3] if str(c).strip()] if isinstance(scene_chars, list) else [],
             )
         )
 
     if not scenes:
-        return plan_scenes_offline(text, title, estimated_duration_sec, ai)
+        return plan_scenes_offline(text, title, estimated_duration_sec, ai, script)
 
     return PlanScenesResponse(
         character_sheet=char_sheet,
+        character_looks=new_looks,
         scenes=scenes,
         used_brain=f"{ai.text_provider}: {ai.text_model}",
     )

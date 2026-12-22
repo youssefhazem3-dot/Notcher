@@ -1,4 +1,4 @@
-import { X } from "lucide-react";
+import { Plus, Trash2, X } from "lucide-react";
 import { useMemo, useRef, useState } from "react";
 import { detectLanguage, type DetectedLanguage } from "../language";
 import {
@@ -8,6 +8,12 @@ import {
 } from "../utils/media";
 
 interface ChapterEditorProps {
+  chapters: { id: string; title: string }[];
+  chapterId: string;
+  locked: boolean;
+  onSelectChapter: (id: string) => void;
+  onAddChapter: () => void;
+  onDeleteChapter: () => void;
   title: string;
   text: string;
   speed: number;
@@ -17,6 +23,12 @@ interface ChapterEditorProps {
 }
 
 export function ChapterEditor({
+  chapters,
+  chapterId,
+  locked,
+  onSelectChapter,
+  onAddChapter,
+  onDeleteChapter,
   title,
   text,
   speed,
@@ -76,12 +88,44 @@ export function ChapterEditor({
   return (
     <section className="flex-1 min-h-[160px] bg-[#18181B] border border-zinc-800/90 rounded-2xl p-3.5 flex flex-col">
       <div className="flex items-center justify-between mb-2">
-        <div className="flex items-center gap-2">
-          <h2 className="text-sm font-semibold text-zinc-100 tracking-tight">
-            Chapter Script
-          </h2>
+        <div className="flex items-center gap-1.5 min-w-0">
+          <select
+            value={chapterId}
+            disabled={locked}
+            aria-label="Chapter"
+            onChange={(e) => onSelectChapter(e.target.value)}
+            className="h-7 min-w-0 max-w-[210px] px-2 rounded-lg bg-[#121215] border border-zinc-800 hover:border-zinc-700 text-xs font-semibold text-zinc-100 focus:outline-none focus:border-amber-500/60 cursor-pointer disabled:opacity-60"
+          >
+            {chapters.map((c, i) => (
+              <option key={c.id} value={c.id}>
+                {i + 1}. {c.title.trim() || "Untitled chapter"}
+              </option>
+            ))}
+          </select>
+          <button
+            type="button"
+            onClick={onAddChapter}
+            disabled={locked}
+            title="Add a chapter"
+            aria-label="Add a chapter"
+            className="w-7 h-7 rounded-lg border border-zinc-800 bg-[#121215] hover:border-zinc-700 text-zinc-300 flex items-center justify-center cursor-pointer disabled:opacity-50"
+          >
+            <Plus className="w-3.5 h-3.5" />
+          </button>
+          {chapters.length > 1 && (
+            <button
+              type="button"
+              onClick={onDeleteChapter}
+              disabled={locked}
+              title="Delete this chapter"
+              aria-label="Delete this chapter"
+              className="w-7 h-7 rounded-lg text-zinc-500 hover:text-rose-300 flex items-center justify-center cursor-pointer disabled:opacity-50"
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+            </button>
+          )}
           {(text.trim().length > 0 || title.trim().length > 0) && (
-            <span className="px-2 py-0.5 rounded-md bg-zinc-800/90 border border-zinc-700/70 text-[10.5px] font-medium text-amber-300">
+            <span className="shrink-0 px-2 py-0.5 rounded-md bg-zinc-800/90 border border-zinc-700/70 text-[10.5px] font-medium text-amber-300">
               {detectedLang.label}
               {detectedLang.rtl ? " • RTL" : ""}
             </span>

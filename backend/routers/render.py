@@ -15,6 +15,17 @@ async def start_render(req: RenderRequest) -> RenderStatus:
     return render_manager.start_job(req)
 
 
+@router.get("", response_model=list[RenderStatus])
+async def list_renders() -> list[RenderStatus]:
+    return render_manager.list_statuses()
+
+
+@router.post("/clear-finished")
+async def clear_finished() -> dict[str, bool]:
+    render_manager.clear_finished()
+    return {"ok": True}
+
+
 @router.get("/{job_id}", response_model=RenderStatus)
 async def get_render_status(job_id: str) -> RenderStatus:
     status = render_manager.get_status(job_id)

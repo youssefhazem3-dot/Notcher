@@ -1,6 +1,7 @@
 import type {
   AISettings,
-  AnalyzeCastResponse,
+  BuildScriptResponse,
+  CharacterProfile,
   AspectPreset,
   CaptionSettings,
   DiscoverModelsResponse,
@@ -9,7 +10,14 @@ import type {
   MediaTimelinePayloadItem,
   MediaTransition,
   OutputQuality,
+  MusicSettings,
+  MusicTrack,
+  NarrationStatus,
   PlanScenesResponse,
+  Project,
+  ProjectData,
+  ProjectSummary,
+  ScriptLine,
   RenderStatus,
   SavedConfig,
   SystemHealth,
@@ -40,46 +48,74 @@ async function jsonFetch<T>(url: string, init?: RequestInit): Promise<T> {
   return res.json() as Promise<T>;
 }
 
+const post = <T>(url: string, payload?: unknown) =>
+  jsonFetch<T>(url, { method: "POST", body: payload === undefined ? undefined : JSON.stringify(payload) });
+
+async function postForBlob(url: string, payload: unknown, fallback: string): Promise<Blob> {
+  const res = await fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) throw new Error(await readErrorDetail(res, fallback));
+  return res.blob();
+}
+
 export const api = {
   getHealth: () => jsonFetch<SystemHealth>("/api/health"),
 
   getConfig: () => jsonFetch<SavedConfig>("/api/config"),
 
-  saveConfig: (payload: {
-    voice_settings?: VoiceSettings;
-    caption_settings?: CaptionSettings;
-    output_quality?: OutputQuality;
-    aspect_ratio?: AspectPreset;
-    media_fit_mode?: MediaFitMode;
-    media_transition?: MediaTransition;
-    ai_settings?: AISettings;
-  }) =>
-    jsonFetch<SavedConfig>("/api/config", {
-      method: "POST",
-      body: JSON.stringify(payload),
-    }),
+  saveConfig: (payload: SavedConfig) => post<SavedConfig>("/api/config", payload),
 
   listVoices: () => jsonFetch<VoiceInfo[]>("/api/voices"),
 
-  analyzeCast: (
-    text: string,
-    narratorVoice: string,
-    sourcePreference?: VoiceSource
-  ) =>
-    jsonFetch<AnalyzeCastResponse>("/api/voices/analyze-cast", {
-      method: "POST",
-      body: JSON.stringify({
-        text,
-        narrator_voice: narratorVoice,
-        source_preference: sourcePreference ?? null,
-      }),
-    }),
+  buildScript: (payload: {
+    text: string;
+    narrator_voice: string;
+    source_preference: VoiceSource;
+    previous: ScriptLine[];
+    use_ai?: boolean;
+    known_characters?: string[];
+    ai?: AISettings;
+  }) => post<BuildScriptResponse>("/api/narration/script", payload),
 
-  previewVoice: async (text: string, voice: VoiceSettings): Promise<Blob> => {
-    const res = await fetch("/api/voices/preview", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
+  previewLine: (line: ScriptLine, voice: VoiceSettings, voiceId: string) =>
+    postForBlob("/api/narration/line", { line, voice, voice_id: voiceId }, "Could not read this line"),
+
+  startNarration: (payload: { title: string; text: string; voice: VoiceSettings; script: ScriptLine[] }) =>
+    post<NarrationStatus>("/api/narration/start", payload),
+  getNarration: (id: string) => jsonFetch<NarrationStatus>(`/api/narration/${id}`),
+  cancelNarration: (id: string) => post<{ cancelled: boolean }>(`/api/narration/${id}/cancel`),
+
+  listSounds: () =>
+    jsonFetch<{ music: MusicTrack[]; sfx: { path: string; label: string }[] }>("/api/narration/sounds"),
+  soundUrl: (path: string) =>
+    path.startsWith("builtin:")
+      ? `/api/narration/sound?name=${encodeURIComponent(path.slice(8))}`
+      : api.streamUrl(path),
+  openAudioDialog: () => post<{ paths: string[] }>("/api/dialogs/open-audio"),
+  pickFolderDialog: () => post<{ cancelled: boolean; path?: string }>("/api/dialogs/pick-folder"),
+
+  listProjects: () => jsonFetch<ProjectSummary[]>("/api/projects"),
+  createProject: (name: string, data: ProjectData) => post<Project>("/api/projects", { name, data }),
+  loadProject: (id: string) => jsonFetch<Project>(`/api/projects/${id}`),
+  saveProject: (id: string, body: string) =>
+    jsonFetch<{ id: string; updated: number }>(`/api/projects/${id}`, { method: "PUT", body }),
+  deleteProject: (id: string) => jsonFetch<{ ok: boolean }>(`/api/projects/${id}`, { method: "DELETE" }),
+
+  importBook: async (file: File): Promise<{ title: string; chapters: { title: string; text: string }[] }> => {
+    const form = new FormData();
+    form.append("file", file);
+    const res = await fetch("/api/import/book", { method: "POST", body: form });
+    if (!res.ok) throw new Error(await readErrorDetail(res, "Could not import this book"));
+    return res.json();
+  },
+
+  previewVoice: (text: string, voice: VoiceSettings) =>
+    postForBlob(
+      "/api/voices/preview",
+      {
         text,
         voice: voice.voice,
         speed: voice.speed,
@@ -87,13 +123,9 @@ export const api = {
         skip_speaker_tags: voice.skip_speaker_tags ?? true,
         normalize_novel_text: voice.normalize_novel_text ?? true,
         expressive_prosody: voice.expressive_prosody ?? true,
-      }),
-    });
-    if (!res.ok) {
-      throw new Error(await readErrorDetail(res, "Voice preview failed"));
-    }
-    return res.blob();
-  },
+      },
+      "Voice preview failed"
+    ),
 
   openMediaDialog: () =>
     jsonFetch<{ cancelled: boolean; items: VideoInfo[] }>("/api/dialogs/open-media", {
@@ -106,9 +138,10 @@ export const api = {
       body: JSON.stringify({ title, chapter_text: chapterText }),
     }),
 
-  uploadDroppedVideo: async (file: File): Promise<VideoInfo> => {
+  uploadDroppedVideo: async (file: File, projectId: string): Promise<VideoInfo> => {
     const form = new FormData();
     form.append("file", file);
+    form.append("project_id", projectId);
     const res = await fetch("/api/media/upload", { method: "POST", body: form });
     if (!res.ok) {
       throw new Error(await readErrorDetail(res, "Could not load dropped media"));
@@ -133,11 +166,21 @@ export const api = {
     aspect_ratio: AspectPreset;
     voice: VoiceSettings;
     captions: CaptionSettings;
+    script: ScriptLine[];
+    sync_scenes: boolean;
+    music: MusicSettings;
+    normalize_loudness: boolean;
+    burn_captions: boolean;
+    export_subtitles: boolean;
+    avoid_overwrite?: boolean;
   }) =>
     jsonFetch<RenderStatus>("/api/render/start", {
       method: "POST",
       body: JSON.stringify(payload),
     }),
+
+  listRenders: () => jsonFetch<RenderStatus[]>("/api/render"),
+  clearFinishedRenders: () => post<{ ok: boolean }>("/api/render/clear-finished"),
 
   cancelRender: (jobId: string) =>
     jsonFetch<{ cancelled: boolean }>(`/api/render/${encodeURIComponent(jobId)}/cancel`, {
@@ -173,6 +216,8 @@ export const api = {
     estimated_duration_sec: number;
     aspect_ratio: AspectPreset;
     ai: AISettings;
+    characters: CharacterProfile[];
+    script: ScriptLine[];
   }) =>
     jsonFetch<PlanScenesResponse>("/api/ai/plan-scenes", {
       method: "POST",
@@ -184,6 +229,9 @@ export const api = {
     prompt: string;
     aspect_ratio: AspectPreset;
     ai: AISettings;
+    characters: CharacterProfile[];
+    seed?: number;
+    project_id: string;
   }) =>
     jsonFetch<GenerateSceneImageResponse>("/api/ai/generate-image", {
       method: "POST",

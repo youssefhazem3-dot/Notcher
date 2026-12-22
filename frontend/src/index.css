@@ -136,3 +136,18 @@ input[type="range"].notcher-slider::-webkit-slider-thumb:hover {
   transform: scale(1.12);
   background: #fef3c7;
 }
+
+/* Caption entrances, matching the exported ASS animations */
+@keyframes cap-fade {
+  from { opacity: 0; }
+}
+@keyframes cap-pop {
+  from { transform: scale(0.7); }
+}
+@keyframes cap-slide_up {
+  from { transform: translateY(0.7em); opacity: 0; }
+}
+@keyframes cap-bounce {
+  0% { transform: scale(0.7); }
+  50% { transform: scale(1.14); }
+}

@@ -24,12 +24,42 @@ def suggest_filename(chapter_text: str) -> str:
     return f"notcher_{datetime.now().strftime('%Y%m%d_%H%M')}.mp4"
 
 
+_MANY_FILES = ("open_media", "open_audio")
+_AUDIO_TYPES = "*.mp3 *.wav *.m4a *.ogg *.flac *.aac *.opus"
+
+
 def _run_powershell_dialog(mode: str, initial_dir: str, initial_file: str) -> str | list[str]:
     """Fallback native Windows Explorer Open/Save dialog via built-in .NET WinForms (works in Embeddable Python without tkinter)."""
     init_dir = (initial_dir or str(Path.home() / "Videos")).replace("'", "''")
     init_file = (initial_file or "notcher_video.mp4").replace("'", "''")
 
-    if mode == "open_media":
+    if mode == "open_audio":
+        types = _AUDIO_TYPES.replace(" ", ";")
+        ps_script = f"""
+Add-Type -AssemblyName System.Windows.Forms
+$owner = New-Object System.Windows.Forms.Form
+$owner.TopMost = $true
+$dlg = New-Object System.Windows.Forms.OpenFileDialog
+$dlg.Title = 'Add Music or Sounds'
+$dlg.Multiselect = $true
+$dlg.Filter = 'Audio|{types}|All Files (*.*)|*.*'
+$result = $dlg.ShowDialog($owner)
+$owner.Dispose()
+if ($result -eq [System.Windows.Forms.DialogResult]::OK) {{ $dlg.FileNames | ForEach-Object {{ Write-Output $_ }} }}
+"""
+    elif mode == "pick_folder":
+        ps_script = f"""
+Add-Type -AssemblyName System.Windows.Forms
+$owner = New-Object System.Windows.Forms.Form
+$owner.TopMost = $true
+$dlg = New-Object System.Windows.Forms.FolderBrowserDialog
+$dlg.Description = 'Save chapter videos in'
+$dlg.SelectedPath = '{init_dir}'
+$result = $dlg.ShowDialog($owner)
+$owner.Dispose()
+if ($result -eq [System.Windows.Forms.DialogResult]::OK) {{ Write-Output $dlg.SelectedPath }}
+"""
+    elif mode == "open_media":
         ps_script = f"""
 Add-Type -AssemblyName System.Windows.Forms
 $owner = New-Object System.Windows.Forms.Form
@@ -65,9 +95,9 @@ if ($result -eq [System.Windows.Forms.DialogResult]::OK) {{ Write-Output $dlg.Fi
         creationflags=SUBPROCESS_NO_WINDOW,
     )
     if res.returncode != 0:
-        return [] if mode == "open_media" else ""
+        return [] if mode in _MANY_FILES else ""
     lines = [ln.strip() for ln in res.stdout.splitlines() if ln.strip()]
-    if mode == "open_media":
+    if mode in _MANY_FILES:
         return lines
     return lines[-1] if lines else ""
 
@@ -78,7 +108,7 @@ def _run_tk_dialog_cli(mode: str, initial_dir: str, initial_file: str) -> None:
         from tkinter import filedialog
     except ImportError:
         selected = _run_powershell_dialog(mode, initial_dir, initial_file)
-        if mode == "open_media":
+        if mode in _MANY_FILES:
             print(json.dumps({"paths": selected if isinstance(selected, list) else []}))
         else:
             print(json.dumps({"path": selected or None}))
@@ -109,7 +139,21 @@ def _run_tk_dialog_cli(mode: str, initial_dir: str, initial_file: str) -> None:
         print(json.dumps({"paths": paths}))
         return
 
+    if mode == "open_audio":
+        chosen = filedialog.askopenfilenames(
+            parent=root, title="Add Music or Sounds",
+            initialdir=initial_dir or str(Path.home() / "Music"),
+            filetypes=[("Audio", _AUDIO_TYPES), ("All Files", "*.*")],
+        )
+        root.destroy()
+        print(json.dumps({"paths": [str(p) for p in chosen or []]}))
+        return
+
     selected = ""
+    if mode == "pick_folder":
+        selected = filedialog.askdirectory(
+            parent=root, title="Save chapter videos in", initialdir=initial_dir or str(Path.home() / "Videos")
+        )
     if mode == "save_mp4":
         selected = filedialog.asksaveasfilename(
             parent=root,
@@ -186,6 +230,24 @@ async def pick_save_mp4_path(chapter_text: str = "") -> Optional[str]:
     return path
 
 
+async def pick_audio_files() -> list[str]:
+    initial_dir = load_config().get("last_audio_dir")
+    payload = await _invoke_dialog_subprocess("open_audio", initial_dir=initial_dir)
+    paths = [p for p in (payload.get("paths") or []) if isinstance(p, str) and p.strip()]
+    if paths:
+        save_config({"last_audio_dir": str(Path(paths[0]).parent)})
+    return paths
+
+
+async def pick_folder() -> Optional[str]:
+    payload = await _invoke_dialog_subprocess("pick_folder", initial_dir=load_config().get("last_save_dir"))
+    path = payload.get("path") or None
+    if path:
+        path = str(Path(path))
+        save_config({"last_save_dir": path})
+    return path
+
+
 def open_in_explorer(path: str) -> bool:
     target = Path(path)
     if not target.exists():
@@ -213,7 +275,7 @@ def open_file_default(path: str) -> bool:
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--mode", required=True, choices=["open_media", "save_mp4"])
+    parser.add_argument("--mode", required=True, choices=["open_media", "save_mp4", "open_audio", "pick_folder"])
     parser.add_argument("--initial-dir", default="")
     parser.add_argument("--initial-file", default="")
     args = parser.parse_args()

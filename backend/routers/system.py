@@ -14,7 +14,9 @@ from backend.services.local_tts import local_tts_provider
 from backend.services.native_dialogs import (
     open_file_default,
     open_in_explorer,
+    pick_audio_files,
     pick_background_media,
+    pick_folder,
     pick_save_mp4_path,
 )
 from backend.services.video_probe import probe_video_info
@@ -69,6 +71,10 @@ async def update_config(payload: dict[str, Any]) -> dict[str, Any]:
         "media_fit_mode",
         "media_transition",
         "ai_settings",
+        "tts_engines",
+        "caption_presets",
+        "last_project_id",
+        "export_options",
     }
     filtered = {k: v for k, v in payload.items() if k in allowed}
     return save_config(filtered)
@@ -98,6 +104,17 @@ async def dialog_save_mp4(req: SaveDialogRequest) -> DialogPathResponse:
     if not selected:
         return DialogPathResponse(cancelled=True, path=None)
     return DialogPathResponse(cancelled=False, path=selected)
+
+
+@router.post("/dialogs/open-audio")
+async def dialog_open_audio() -> dict[str, list[str]]:
+    return {"paths": await pick_audio_files()}
+
+
+@router.post("/dialogs/pick-folder", response_model=DialogPathResponse)
+async def dialog_pick_folder() -> DialogPathResponse:
+    selected = await pick_folder()
+    return DialogPathResponse(cancelled=not selected, path=selected)
 
 
 @router.post("/system/open-folder")

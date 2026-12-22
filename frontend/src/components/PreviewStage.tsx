@@ -8,9 +8,13 @@ import type {
   MediaFitMode,
   MediaTimelineItem,
   MediaTransition,
+  NarrationStatus,
+  NarrationWord,
   OutputQuality,
+  ScriptLine,
   VoiceSettings,
 } from "../types";
+import { EMOTION_LOOK, batchWords, canSync, speakerColor, syncedSpans, type ColorMap } from "../utils/story";
 import {
   CAPTION_FONT_SCALE,
   computeOutputSpec,
@@ -39,6 +43,16 @@ interface PreviewStageProps {
   onPickMedia: () => void;
   onDropMedia: (files: File[]) => void;
   onToggleVoicePreview: () => void;
+  script: ScriptLine[];
+  colors: ColorMap;
+  syncScenes: boolean;
+  showCaptions: boolean;
+  narration: NarrationStatus | null;
+  narrationStale: boolean;
+  seekRequest: { lineId: string } | null;
+  onNarrate: () => void;
+  onCancelNarration: () => void;
+  onActiveLine: (lineId: string | null) => void;
 }
 
 const SAMPLE_TEXT =
@@ -72,67 +86,32 @@ function tokenizePreservingPunctuation(paragraph: string): string[] {
 }
 
 interface PreviewStep {
-  batch: string[];
-  activeIdx: number; // -1 means clean pause frame (no captions shown!)
+  batch: number; // -1 means clean pause frame (no captions shown!)
+  activeIdx: number;
 }
 
-function buildPreviewSteps(
-  text: string,
-  wordsPerChunk: number,
-  skipSpeakerTags: boolean
-): PreviewStep[] {
-  const source = text.trim() || SAMPLE_TEXT;
-  const paragraphs = splitParagraphs(source).map((p) => p.replace(/\s*\n\s*/g, " "));
+const PREVIEW_WORDS = 64;
+const SPEAKER_TAG_RE = /^[A-Z\u00C0-\u024F\u0600-\u06FF\u3040-\u9FFF][^:：]{0,20}[:：]$/;
 
-  const target = Math.max(1, wordsPerChunk);
-  const steps: PreviewStep[] = [];
-  let totalWordsUsed = 0;
-
-  for (let pIdx = 0; pIdx < paragraphs.length && totalWordsUsed < 64; pIdx++) {
-    const tokens = tokenizePreservingPunctuation(paragraphs[pIdx]).slice(0, 64 - totalWordsUsed);
-    totalWordsUsed += tokens.length;
-
-    const firstIsSpeakerPrefix =
-      skipSpeakerTags &&
-      tokens.length >= 2 &&
-      /^[A-Z\u00C0-\u024F\u0600-\u06FF\u3040-\u9FFF][^:：]{0,20}[:：]$/.test(tokens[0]);
-
-    const paraBatches: { words: string[]; silentFirst: boolean }[] = [];
-    let buf: string[] = [];
-    let batchHasSilentFirst = false;
-    for (let tIdx = 0; tIdx < tokens.length; tIdx++) {
-      const w = tokens[tIdx];
-      if (tIdx === 0 && firstIsSpeakerPrefix) {
-        buf.push(w);
-        batchHasSilentFirst = true;
-        continue;
-      }
-      buf.push(w);
-      const spokenLen = batchHasSilentFirst ? buf.length - 1 : buf.length;
-      const endsSentence = /[.!?…؟。！？]["'”\])]*$/.test(w);
-      if (spokenLen >= target || (endsSentence && spokenLen >= Math.max(2, Math.floor(target / 2)))) {
-        paraBatches.push({ words: buf, silentFirst: batchHasSilentFirst });
-        buf = [];
-        batchHasSilentFirst = false;
-      }
-    }
-    if (buf.length > 0) paraBatches.push({ words: buf, silentFirst: batchHasSilentFirst });
-
-    for (const b of paraBatches) {
-      const startIdx = b.silentFirst && b.words.length > 1 ? 1 : 0;
-      for (let i = startIdx; i < b.words.length; i++) {
-        steps.push({ batch: b.words, activeIdx: i });
-      }
-    }
-
-    // Show clean blank pause frames between paragraphs (matching exported narrator pause!)
-    if (pIdx < paragraphs.length - 1 && totalWordsUsed < 64) {
-      steps.push({ batch: [], activeIdx: -1 });
-      steps.push({ batch: [], activeIdx: -1 });
-    }
+/** The opening of the chapter as untimed words, for the looping caption sample. */
+function sampleWords(text: string, script: ScriptLine[], skipSpeakerTags: boolean): NarrationWord[] {
+  const pieces: Pick<ScriptLine, "text" | "paragraph" | "speaker" | "emotion">[] =
+    text.trim() && script.length > 0
+      ? script.slice(0, PREVIEW_WORDS)
+      : splitParagraphs(text.trim() || SAMPLE_TEXT).map((p, i) => ({ text: p, paragraph: i, emotion: "neutral" }));
+  const words: NarrationWord[] = [];
+  for (const piece of pieces) {
+    const tokens = tokenizePreservingPunctuation(piece.text);
+    const tagged = skipSpeakerTags && tokens.length >= 2 && SPEAKER_TAG_RE.test(tokens[0]);
+    tokens.forEach((t, i) =>
+      words.push({
+        text: t, start: 0, end: 0, paragraph: piece.paragraph, silent: i === 0 && tagged,
+        speaker: piece.speaker, emotion: piece.emotion,
+      })
+    );
+    if (words.length >= PREVIEW_WORDS) break;
   }
-
-  return steps.length > 0 ? steps : [{ batch: ["Notcher"], activeIdx: 0 }];
+  return words.slice(0, PREVIEW_WORDS);
 }
 
 export function PreviewStage({
@@ -154,6 +133,16 @@ export function PreviewStage({
   onPickMedia,
   onDropMedia,
   onToggleVoicePreview,
+  script,
+  colors,
+  syncScenes,
+  showCaptions,
+  narration,
+  narrationStale,
+  seekRequest,
+  onNarrate,
+  onCancelNarration,
+  onActiveLine,
 }: PreviewStageProps) {
   const stageRef = useRef<HTMLDivElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
@@ -167,10 +156,78 @@ export function PreviewStage({
   const hasTitle = chapterTitle.trim().length > 0;
   const titleLang = useMemo(() => detectLanguage(chapterTitle), [chapterTitle]);
 
-  const { spans, totalDuration } = useMemo(
-    () => computeTimelineSpans(mediaItems, mediaTransition),
-    [mediaItems, mediaTransition]
-  );
+
+  // ---- Narration playback: the real reading drives pictures and captions
+  const audioRef = useRef<HTMLAudioElement | null>(null);
+  const [follow, setFollow] = useState(false);
+  const [playing, setPlaying] = useState(false);
+  const [audioTime, setAudioTime] = useState(0);
+  const ready = narration?.state === "done" && narration.audio_path ? narration : null;
+  const working = narration?.state === "working" ? narration : null;
+  const following = follow && ready !== null;
+
+  // A finished narration starts by itself; a new one always starts from the top
+  useEffect(() => {
+    setAudioTime(0);
+    setPlaying(false);
+    setFollow(Boolean(ready));
+    if (ready) audioRef.current?.play().catch(() => {});
+  }, [ready?.job_id]);
+
+  useEffect(() => {
+    if (!playing) return;
+    const id = window.setInterval(() => setAudioTime(audioRef.current?.currentTime ?? 0), 50);
+    return () => window.clearInterval(id);
+  }, [playing]);
+
+  const seek = (time: number, play = playing) => {
+    const el = audioRef.current;
+    if (!el) return;
+    el.currentTime = time;
+    setAudioTime(time);
+    setFollow(true);
+    if (play) el.play().catch(() => {});
+  };
+
+  useEffect(() => {
+    const line = seekRequest && ready?.lines.find((l) => l.line_id === seekRequest.lineId);
+    if (line) seek(line.start + 0.01, true);
+  }, [seekRequest]);
+
+  const { spans, totalDuration } = useMemo(() => {
+    const plain = computeTimelineSpans(mediaItems, mediaTransition);
+    if (!following || !ready) return plain;
+    if (syncScenes && canSync(mediaItems)) {
+      return { spans: syncedSpans(mediaItems, ready), totalDuration: ready.duration };
+    }
+    if (mediaFitMode === "stretch" && plain.totalDuration > 0) {
+      const k = ready.duration / plain.totalDuration;
+      return {
+        spans: plain.spans.map((s) => ({ ...s, start: s.start * k, end: s.end * k })),
+        totalDuration: ready.duration,
+      };
+    }
+    return plain;
+  }, [following, ready, mediaItems, mediaTransition, mediaFitMode, syncScenes]);
+  const clock = !following
+    ? timelineTime
+    : totalDuration <= 0
+    ? 0
+    : mediaFitMode === "loop"
+    ? audioTime % totalDuration
+    : Math.min(audioTime, totalDuration - 0.01);
+  const moving = following ? playing : animateCaptions;
+
+  const activeLineId = useMemo(() => {
+    if (!following || !ready) return null;
+    let found: string | null = null;
+    for (const l of ready.lines) {
+      if (l.start > audioTime + 0.05) break;
+      found = l.line_id;
+    }
+    return found;
+  }, [following, ready, audioTime]);
+  useEffect(() => onActiveLine(activeLineId), [activeLineId, onActiveLine]);
 
   // Jump preview clock cleanly when user clicks an item in the Mini Timeline
   const lastSelectedRef = useRef<string | null>(null);
@@ -180,6 +237,7 @@ export function PreviewStage({
       const found = spans.find((s) => s.item.id === selectedMediaId);
       if (found) {
         setTimelineTime(found.start + 0.01);
+        if (following) seek(found.start + 0.01);
       }
     } else if (!selectedMediaId) {
       lastSelectedRef.current = null;
@@ -197,7 +255,7 @@ export function PreviewStage({
 
   // Smooth preview clock for multi-item timeline playback
   useEffect(() => {
-    if (!animateCaptions || spans.length === 0 || totalDuration <= 0) return;
+    if (following || !animateCaptions || spans.length === 0 || totalDuration <= 0) return;
     const intervalMs = 100;
     const id = window.setInterval(() => {
       setTimelineTime((prev) => {
@@ -209,26 +267,26 @@ export function PreviewStage({
       });
     }, intervalMs);
     return () => window.clearInterval(id);
-  }, [animateCaptions, spans.length, totalDuration]);
+  }, [following, animateCaptions, spans.length, totalDuration]);
 
   // Find active visual item at timelineTime
   const activeSpanInfo = useMemo(() => {
     if (spans.length === 0) return null;
     for (let i = spans.length - 1; i >= 0; i--) {
-      if (timelineTime >= spans[i].start) {
+      if (clock >= spans[i].start) {
         return { span: spans[i], index: i };
       }
     }
     return { span: spans[0], index: 0 };
-  }, [spans, timelineTime]);
+  }, [spans, clock]);
 
   const activeItem = activeSpanInfo?.span.item ?? null;
   const activeIndex = activeSpanInfo?.index ?? 0;
   const localOffset = activeSpanInfo
-    ? Math.max(0, timelineTime - activeSpanInfo.span.start)
+    ? Math.max(0, clock - activeSpanInfo.span.start)
     : 0;
   const localProgress = activeItem
-    ? Math.min(1, localOffset / Math.max(0.5, activeItem.duration))
+    ? Math.min(1, localOffset / Math.max(0.5, activeSpanInfo!.span.end - activeSpanInfo!.span.start))
     : 0;
   const activeIsImage = activeItem ? (activeItem.info.media_type ?? "video") === "image" : false;
 
@@ -245,14 +303,14 @@ export function PreviewStage({
           // ignore if metadata not yet loaded
         }
       }
-      if (animateCaptions) {
+      if (moving) {
         vid.play().catch(() => {});
       } else {
         vid.pause();
       }
     };
     applyStart();
-  }, [animateCaptions, activeItem?.id, activeItem?.info.path, activeItem?.trim_start, activeIsImage]);
+  }, [moving, activeItem?.id, activeItem?.info.path, activeItem?.trim_start, activeIsImage]);
 
   // If title gets cleared while viewing Title Card, switch back to Captions automatically
   useEffect(() => {
@@ -274,30 +332,56 @@ export function PreviewStage({
     return () => ro.disconnect();
   }, []);
 
-  const steps = useMemo(
-    () =>
-      buildPreviewSteps(
-        chapterText,
-        captions.words_per_chunk,
-        voiceSettings.skip_speaker_tags ?? true
-      ),
-    [chapterText, captions.words_per_chunk, voiceSettings.skip_speaker_tags]
+  const liveBatches = useMemo(
+    () => batchWords(sampleWords(chapterText, script, voiceSettings.skip_speaker_tags ?? true), captions),
+    [chapterText, script, captions, voiceSettings.skip_speaker_tags]
   );
+  const steps = useMemo(() => {
+    const out: PreviewStep[] = [];
+    liveBatches.forEach((b, i) => {
+      // Blank frames between paragraphs, like the narrator's pause in the export
+      if (i > 0 && b.words[0].paragraph !== liveBatches[i - 1].words[0].paragraph) {
+        out.push({ batch: -1, activeIdx: -1 }, { batch: -1, activeIdx: -1 });
+      }
+      b.words.forEach((w, k) => {
+        if (!w.silent) out.push({ batch: i, activeIdx: k });
+      });
+    });
+    return out;
+  }, [liveBatches]);
+
+  const spokenBatches = useMemo(() => (ready ? batchWords(ready.words, captions) : []), [ready, captions]);
 
   useEffect(() => {
     setTick(0);
-  }, [steps]);
+  }, [steps.length]);
 
   useEffect(() => {
-    if (!animateCaptions || steps.length <= 1) return;
+    if (following || !animateCaptions || steps.length <= 1) return;
     const msPerWord = Math.max(180, Math.round(370 / Math.max(0.75, voiceSettings.speed)));
     const id = window.setInterval(() => {
       setTick((prev) => (prev + 1) % steps.length);
     }, msPerWord);
     return () => window.clearInterval(id);
-  }, [animateCaptions, steps.length, voiceSettings.speed]);
+  }, [following, animateCaptions, steps.length, voiceSettings.speed]);
 
-  const currentStep = steps[tick % steps.length] || { batch: [], activeIdx: -1 };
+  const currentStep: PreviewStep = useMemo(() => {
+    if (!following) return steps[tick % Math.max(1, steps.length)] ?? { batch: -1, activeIdx: -1 };
+    const batch = spokenBatches.findIndex((b) => audioTime >= b.start && audioTime < b.end + 0.05);
+    if (batch < 0) return { batch: -1, activeIdx: -1 };
+    const words = spokenBatches[batch].words;
+    let activeIdx = 0;
+    words.forEach((w, i) => {
+      if (!w.silent && w.start <= audioTime) activeIdx = i;
+    });
+    return { batch, activeIdx };
+  }, [following, steps, tick, spokenBatches, audioTime]);
+  const shownWords = (following ? spokenBatches : liveBatches)[currentStep.batch]?.words ?? [];
+  const lead = shownWords.find((w) => !w.silent) ?? shownWords[0];
+  const look = captions.emotion_styles && lead ? EMOTION_LOOK[lead.emotion] : undefined;
+  const baseColor =
+    captions.speaker_colors && lead?.speaker ? speakerColor(lead.speaker, colors) : captions.text_color;
+  const showTitle = hasTitle && (following ? audioTime < (ready?.title_duration ?? 0) : previewMode === "title");
 
   const primaryMedia = mediaItems[0]?.info ?? null;
   const spec = computeOutputSpec(primaryMedia, outputQuality, aspectRatio);
@@ -321,7 +405,7 @@ export function PreviewStage({
   const previewFontPx = Math.max(
     11,
     refDim * baseRatio * (captions.font_size / 100) * presetFactor * fontFactor
-  );
+  ) * (look?.scale ?? 1);
   const marginPct =
     spec.orientation === "portrait" ? 8 : spec.orientation === "landscape" ? 11 : 9;
 
@@ -332,7 +416,9 @@ export function PreviewStage({
       : `0 2px 6px rgba(0,0,0,0.9), -${outlinePx}px -${outlinePx}px 0 #09090B, ${outlinePx}px -${outlinePx}px 0 #09090B, -${outlinePx}px ${outlinePx}px 0 #09090B, ${outlinePx}px ${outlinePx}px 0 #09090B`;
 
   const applyUpper =
-    captions.uppercase && !detectedLang.rtl && detectedLang.script === "latin";
+    (captions.uppercase || (captions.emotion_styles && lead?.emotion === "shouting")) &&
+    !detectedLang.rtl &&
+    detectedLang.script === "latin";
 
   // Reddit card proportional width matching backend title_card.py
   const cardWidthPct =
@@ -413,7 +499,7 @@ export function PreviewStage({
                   ref={videoRef}
                   key={`${activeItem.id}-${activeItem.info.path}`}
                   src={api.streamUrl(activeItem.info.path)}
-                  autoPlay={animateCaptions}
+                  autoPlay={moving}
                   loop
                   muted
                   playsInline
@@ -425,7 +511,7 @@ export function PreviewStage({
                         // ignore
                       }
                     }
-                    if (!animateCaptions) e.currentTarget.pause();
+                    if (!moving) e.currentTarget.pause();
                   }}
                   disablePictureInPicture
                   disableRemotePlayback
@@ -456,7 +542,7 @@ export function PreviewStage({
           )}
 
           {/* Overlay: either Live Reddit Title Card OR Live Captions */}
-          {previewMode === "title" && hasTitle ? (
+          {showTitle ? (
             <div className="absolute inset-0 pointer-events-none flex items-center justify-center">
               <div
                 dir={titleLang.rtl ? "rtl" : "ltr"}
@@ -541,7 +627,7 @@ export function PreviewStage({
               </div>
             </div>
           ) : (
-            currentStep.batch.length > 0 && (
+            showCaptions && shownWords.length > 0 && (
               <div
                 dir={detectedLang.rtl ? "rtl" : "ltr"}
                 style={{
@@ -553,8 +639,13 @@ export function PreviewStage({
                 className="absolute pointer-events-none flex justify-center text-center"
               >
                 <div
+                  key={`${following ? "n" : "s"}${currentStep.batch}`}
                   dir={detectedLang.rtl ? "rtl" : "ltr"}
                   style={{
+                    animation: ["none", "reveal"].includes(captions.animation)
+                      ? undefined
+                      : `cap-${captions.animation} ${captions.animation === "bounce" ? 220 : 140}ms ease-out`,
+                    fontStyle: look?.italic ? "italic" : undefined,
                     fontFamily: `"${activeFont}", "Montserrat ExtraBold", sans-serif`,
                     fontWeight: activeFont === "Bebas Neue" ? 400 : 700,
                     fontSize: `${previewFontPx}px`,
@@ -570,9 +661,9 @@ export function PreviewStage({
                       ? "0 1px 4px rgba(0,0,0,0.65)"
                       : textOutlineShadow,
                   }}
-                  className="max-w-full break-words transition-all duration-100"
+                  className="max-w-full break-words"
                 >
-                  {currentStep.batch.map((word, idx) => {
+                  {shownWords.map(({ text: word }, idx) => {
                     const isActive =
                       captions.preset !== "clean_batch" && idx === currentStep.activeIdx;
                     const displayWord = applyUpper ? word.toUpperCase() : word;
@@ -580,7 +671,8 @@ export function PreviewStage({
                       <span
                         key={`${idx}-${word}`}
                         style={{
-                          color: isActive ? captions.highlight_color : captions.text_color,
+                          color: isActive ? captions.highlight_color : baseColor,
+                          opacity: captions.animation === "reveal" && idx > currentStep.activeIdx ? 0 : 1,
                           display: "inline-block",
                           transform:
                             isActive &&
@@ -603,7 +695,7 @@ export function PreviewStage({
           )}
 
           {/* Top-left Title Card / Captions preview toggle when title is entered */}
-          {hasTitle && (
+          {hasTitle && !following && (
             <div className="absolute top-2.5 left-2.5 p-0.5 rounded-full bg-black/60 border border-white/10 backdrop-blur-sm inline-flex items-center text-[11px]">
               <button
                 type="button"
@@ -633,16 +725,20 @@ export function PreviewStage({
           {/* Subtle live preview play/pause pill (pauses both media timeline & captions) */}
           <button
             type="button"
-            onClick={() => setAnimateCaptions((v) => !v)}
-            title={animateCaptions ? "Pause preview" : "Resume preview"}
+            onClick={() => {
+              if (!following) setAnimateCaptions((v) => !v);
+              else if (playing) audioRef.current?.pause();
+              else audioRef.current?.play().catch(() => {});
+            }}
+            title={moving ? "Pause preview" : "Resume preview"}
             className="absolute top-2.5 right-2.5 px-2.5 py-1 rounded-full bg-black/55 hover:bg-black/75 border border-white/10 text-[11px] text-zinc-200 inline-flex items-center gap-1.5 backdrop-blur-sm transition-colors cursor-pointer"
           >
-            {animateCaptions ? (
+            {moving ? (
               <>
                 <Pause className="w-3 h-3 text-amber-400" />
                 <span>
                   {mediaItems.length > 1
-                    ? `${activeIndex + 1}/${mediaItems.length} • ${formatTimecode(timelineTime)}`
+                    ? `${activeIndex + 1}/${mediaItems.length} • ${formatTimecode(clock)}`
                     : "Live Preview"}
                 </span>
               </>
@@ -668,6 +764,7 @@ export function PreviewStage({
                     title={`${i + 1}. ${sp.item.info.filename} (${formatTimecode(sp.start)} – ${formatTimecode(sp.end)})`}
                     onClick={() => {
                       setTimelineTime(sp.start + 0.01);
+                      if (following) seek(sp.start + 0.01);
                       onSelectMedia(sp.item.id);
                     }}
                     style={{ width: `${widthPct}%` }}
@@ -685,6 +782,83 @@ export function PreviewStage({
             </div>
           )}
         </div>
+      </div>
+
+      {/* Full narration preview */}
+      <div className="shrink-0 bg-[#18181B] border border-zinc-800/90 rounded-2xl px-3 py-2 flex items-center gap-3">
+        {ready && (
+          <audio
+            ref={audioRef}
+            key={ready.job_id}
+            src={api.streamUrl(ready.audio_path!)}
+            preload="auto"
+            onPlay={() => {
+              setPlaying(true);
+              setFollow(true);
+            }}
+            onPause={() => setPlaying(false)}
+            onEnded={() => {
+              setPlaying(false);
+              setFollow(false);
+            }}
+          />
+        )}
+        {working ? (
+          <>
+            <Loader2 className="w-4 h-4 animate-spin text-amber-400 shrink-0" />
+            <span className="text-xs text-zinc-300 w-48 truncate">{working.stage_label}</span>
+            <div className="flex-1 h-1.5 rounded-full bg-zinc-800 overflow-hidden">
+              <div className="h-full bg-amber-500 transition-all" style={{ width: `${Math.max(3, working.progress)}%` }} />
+            </div>
+            <button type="button" onClick={onCancelNarration} className="text-xs text-zinc-400 hover:text-zinc-200 cursor-pointer">
+              Cancel
+            </button>
+          </>
+        ) : (
+          <>
+            {ready && (
+              <button
+                type="button"
+                onClick={() => (playing ? audioRef.current?.pause() : audioRef.current?.play().catch(() => {}))}
+                aria-label={playing ? "Pause narration" : "Play narration"}
+                className="w-8 h-8 rounded-full bg-amber-500 hover:bg-amber-400 text-[#0E0E10] flex items-center justify-center shrink-0 cursor-pointer"
+              >
+                {playing ? <Pause className="w-3.5 h-3.5 fill-current" /> : <Play className="w-3.5 h-3.5 fill-current ml-0.5" />}
+              </button>
+            )}
+            {ready ? (
+              <>
+                <input
+                  type="range"
+                  min={0}
+                  max={ready.duration}
+                  step={0.05}
+                  value={Math.min(audioTime, ready.duration)}
+                  onChange={(e) => seek(Number(e.target.value))}
+                  aria-label="Narration position"
+                  className="notcher-slider flex-1"
+                />
+                <span className="text-[11px] font-mono text-zinc-400 tabular-nums shrink-0">
+                  {formatTimecode(audioTime)} / {formatTimecode(ready.duration)}
+                </span>
+              </>
+            ) : (
+              <span className="flex-1 min-w-0 truncate text-xs text-zinc-400">
+                Hear the whole chapter with its voices, pictures and captions before you render.
+              </span>
+            )}
+            {(!ready || narrationStale) && (
+              <button
+                type="button"
+                onClick={onNarrate}
+                disabled={!chapterText.trim()}
+                className="px-3 py-1.5 rounded-lg bg-zinc-800/90 hover:bg-zinc-700/90 border border-zinc-700/70 text-xs font-medium text-zinc-100 shrink-0 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+              >
+                {ready ? "Update narration" : "Narrate chapter"}
+              </button>
+            )}
+          </>
+        )}
       </div>
 
       {/* Media & Voice Quick-Summary Strip */}

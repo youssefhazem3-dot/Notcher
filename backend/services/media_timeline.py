@@ -13,6 +13,7 @@ from backend.services.ffmpeg_locator import build_h264_codec_args, run_ffmpeg_wi
 from backend.services.video_probe import probe_video_info
 
 TIMELINE_FPS = 30
+MIN_SCENE_SECONDS = 1.2
 
 
 @dataclass
@@ -68,9 +69,53 @@ def prepare_image_canvas(
     return dest_path
 
 
-def resolve_timeline(req: RenderRequest, audio_duration: float) -> ResolvedTimeline:
+def sync_items_to_narration(
+    items: list[MediaTimelineItem],
+    paragraph_starts: dict[int, float],
+    audio_duration: float,
+    overlap: float,
+) -> list[MediaTimelineItem]:
+    """
+    Give each scene exactly the time its paragraphs take to read. Starts land on whole
+    frames so rounding never accumulates, and `overlap` is added back for crossfades.
+    """
+    if not paragraph_starts or any(it.paragraph_start is None for it in items):
+        return items
+    last_para = max(paragraph_starts)
+    ordered = sorted(items, key=lambda it: it.paragraph_start or 0)
+    starts: list[float] = []
+    for it in ordered:
+        para = min(it.paragraph_start or 0, last_para)
+        while para not in paragraph_starts and para < last_para:
+            para += 1
+        starts.append(paragraph_starts.get(para, 0.0))
+    starts[0] = 0.0  # the first picture also covers the title card
+    for i in range(1, len(starts)):
+        starts[i] = max(starts[i], starts[i - 1] + MIN_SCENE_SECONDS)
+    starts = [round(s * TIMELINE_FPS) / TIMELINE_FPS for s in starts]
+
+    synced: list[MediaTimelineItem] = []
+    for i, it in enumerate(ordered):
+        if i + 1 < len(ordered):
+            length = starts[i + 1] - starts[i] + overlap
+        else:
+            length = max(MIN_SCENE_SECONDS, audio_duration - starts[i]) + 0.5
+        synced.append(it.model_copy(update={"duration": round(length, 4)}))
+    return synced
+
+
+def resolve_timeline(
+    req: RenderRequest,
+    audio_duration: float,
+    paragraph_starts: Optional[dict[int, float]] = None,
+) -> ResolvedTimeline:
     """Resolve user media items + fit mode into concrete render segments."""
     raw_items: list[MediaTimelineItem] = list(req.media_items)
+    if req.sync_scenes and paragraph_starts and len(raw_items) > 1:
+        crossfading = req.media_transition == "crossfade" and req.transition_duration > 0.05
+        raw_items = sync_items_to_narration(
+            raw_items, paragraph_starts, audio_duration, req.transition_duration if crossfading else 0.0
+        )
     if not raw_items:
         if not req.video_path:
             raise ValueError("Attach at least one background video or image.")

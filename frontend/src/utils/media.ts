@@ -180,5 +180,7 @@ export function scenesToTimelineItems(scenes: ScenePlanItem[]): MediaTimelineIte
       trim_start: 0,
       trim_end: null,
       ken_burns: true,
+      paragraph_start: s.paragraph_start,
+      paragraph_end: s.paragraph_end,
     }));
 }

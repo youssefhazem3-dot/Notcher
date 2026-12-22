@@ -7,17 +7,19 @@ import {
   Search,
   Sparkles,
   Square,
-  Users,
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { DetectedLanguage } from "../language";
-import type { DetectedCharacter, VoiceInfo, VoiceSettings, VoiceSource } from "../types";
+import type { TTSEngineSettings, VoiceInfo, VoiceSettings, VoiceSource } from "../types";
+import { voiceSourceOf } from "../utils/story";
+import { SliderRow, fieldClass, smallButtonClass } from "./ui";
 
 interface VoiceTabProps {
   voices: VoiceInfo[];
   loadingVoices: boolean;
   detectedLang: DetectedLanguage;
-  detectedCharacters: DetectedCharacter[];
+  engines: TTSEngineSettings;
+  onSaveEngines: (next: TTSEngineSettings) => Promise<void>;
   hasText: boolean;
   settings: VoiceSettings;
   previewState: "idle" | "loading" | "playing";
@@ -30,7 +32,8 @@ export function VoiceTab({
   voices,
   loadingVoices,
   detectedLang,
-  detectedCharacters,
+  engines,
+  onSaveEngines,
   hasText,
   settings,
   previewState,
@@ -40,8 +43,13 @@ export function VoiceTab({
 }: VoiceTabProps) {
   const [query, setQuery] = useState("");
   const [sourceFilter, setSourceFilter] = useState<VoiceSource>(() =>
-    settings.voice.startsWith("local:") ? "local" : "online"
+    voiceSourceOf(settings.voice)
   );
+  const [engineDraft, setEngineDraft] = useState(engines);
+  const [savingEngines, setSavingEngines] = useState(false);
+  const [showEngines, setShowEngines] = useState(false);
+  useEffect(() => setEngineDraft(engines), [engines]);
+  useEffect(() => setSourceFilter(voiceSourceOf(settings.voice)), [settings.voice]);
   const autoSwitchedOfflineRef = useRef(false);
 
   const onlineCount = useMemo(
@@ -50,6 +58,11 @@ export function VoiceTab({
   );
   const localCount = useMemo(
     () => voices.filter((v) => v.source === "local").length,
+    [voices]
+  );
+
+  const expressiveCount = useMemo(
+    () => voices.filter((v) => v.source === "expressive").length,
     [voices]
   );
 
@@ -109,16 +122,6 @@ export function VoiceTab({
     [voices, settings.voice]
   );
 
-  // Cast dropdown voice pool: prioritize matching language + active source
-  const castVoiceOptions = useMemo(() => {
-    const langCode = currentVoice?.language_code || detectedLang.code || "en";
-    const primary = sourceVoices.filter((v) => v.language_code === langCode);
-    const secondary = voices.filter(
-      (v) => v.language_code === langCode && v.source !== sourceFilter
-    );
-    return primary.length > 0 ? [...primary, ...secondary] : sourceVoices.length > 0 ? sourceVoices : voices;
-  }, [voices, sourceVoices, currentVoice?.language_code, detectedLang.code, sourceFilter]);
-
   // Prefer suggesting a matching language voice within the active Online/Local mode
   const matchingFirstVoice = useMemo(
     () =>
@@ -131,6 +134,7 @@ export function VoiceTab({
     hasText &&
     matchingFirstVoice &&
     currentVoice &&
+    currentVoice.language_code !== "multi" &&
     currentVoice.language_code !== detectedLang.code;
 
   const update = (patch: Partial<VoiceSettings>) =>
@@ -139,23 +143,10 @@ export function VoiceTab({
   const skipSpeakerTags = settings.skip_speaker_tags ?? true;
   const normalizeNovelText = settings.normalize_novel_text ?? true;
   const expressiveProsody = settings.expressive_prosody ?? true;
-  const autoCastVoices = settings.auto_cast_voices ?? true;
-  const charMap = settings.character_voices ?? {};
-
-  const setCharacterVoice = (name: string, voiceId: string) => {
-    const nextMap = { ...charMap };
-    if (!voiceId) {
-      delete nextMap[name];
-    } else {
-      nextMap[name] = voiceId;
-    }
-    update({ character_voices: nextMap });
-  };
-
   return (
     <div className="flex flex-col gap-2 max-h-[296px] overflow-y-auto pr-1">
       {/* Online vs Local (Offline) Mode Switcher */}
-      <div className="grid grid-cols-2 gap-2 shrink-0">
+      <div className="grid grid-cols-3 gap-2 shrink-0">
         <button
           type="button"
           onClick={() => {
@@ -187,12 +178,82 @@ export function VoiceTab({
           }`}
         >
           <HardDrive className="w-3.5 h-3.5" />
-          <span>Local (Offline)</span>
+          <span>Offline</span>
           {!loadingVoices && (
             <span className="text-[10.5px] opacity-75 tabular-nums">({localCount})</span>
           )}
         </button>
+
+        <button
+          type="button"
+          onClick={() => setSourceFilter("expressive")}
+          className={`h-8.5 px-3 rounded-xl border text-xs font-medium inline-flex items-center justify-center gap-1.5 transition-all cursor-pointer ${
+            sourceFilter === "expressive"
+              ? "border-amber-500/80 bg-amber-500/12 text-amber-300 shadow-[0_0_12px_rgba(245,158,11,0.14)]"
+              : "border-zinc-800 bg-[#121215] text-zinc-400 hover:text-zinc-200 hover:border-zinc-700"
+          }`}
+        >
+          <Sparkles className="w-3.5 h-3.5" />
+          <span>Expressive</span>
+          {!loadingVoices && expressiveCount > 0 && (
+            <span className="text-[10.5px] opacity-75 tabular-nums">({expressiveCount})</span>
+          )}
+        </button>
       </div>
+
+      {sourceFilter === "expressive" && !loadingVoices && (
+        expressiveCount > 0 && !showEngines ? (
+          <button type="button" onClick={() => setShowEngines(true)} className="self-end text-[11px] text-zinc-500 hover:text-zinc-300 cursor-pointer shrink-0">
+            Connection settings
+          </button>
+        ) : (
+          <form
+            className="rounded-xl border border-zinc-800 bg-[#121215] p-2.5 space-y-1.5 shrink-0"
+            onSubmit={async (e) => {
+              e.preventDefault();
+              setSavingEngines(true);
+              await onSaveEngines(engineDraft);
+              setSavingEngines(false);
+              setShowEngines(false);
+            }}
+          >
+            <p className="text-[11px] text-zinc-400">
+              These voices act out each line&apos;s emotion. Use a Google Gemini key, or a Chatterbox server you run yourself.
+              Gemini sends the chapter text to Google and may cost money.
+            </p>
+            <div className="grid grid-cols-2 gap-1.5">
+              <input
+                type="password"
+                autoComplete="off"
+                value={engineDraft.gemini_api_key}
+                onChange={(e) => setEngineDraft({ ...engineDraft, gemini_api_key: e.target.value })}
+                placeholder="Gemini API key"
+                aria-label="Gemini API key"
+                className={fieldClass}
+              />
+              <select
+                value={engineDraft.gemini_model}
+                onChange={(e) => setEngineDraft({ ...engineDraft, gemini_model: e.target.value })}
+                aria-label="Gemini voice model"
+                className={fieldClass}
+              >
+                <option value="gemini-3.8-flash-tts">Gemini 3.8 Flash TTS</option>
+                <option value="gemini-3.8-flash-lite-tts">Gemini 3.8 Flash-Lite TTS</option>
+              </select>
+              <input
+                value={engineDraft.chatterbox_url}
+                onChange={(e) => setEngineDraft({ ...engineDraft, chatterbox_url: e.target.value })}
+                placeholder="Chatterbox, e.g. http://127.0.0.1:8004"
+                aria-label="Chatterbox server address"
+                className={fieldClass}
+              />
+              <button type="submit" disabled={savingEngines} className={smallButtonClass}>
+                {savingEngines ? <Loader2 className="w-3 h-3 animate-spin" /> : null} Connect
+              </button>
+            </div>
+          </form>
+        )
+      )}
 
       {/* Quick 1-click switch suggestion if pasted text is in another language */}
       {showLangSwitchHint && matchingFirstVoice && (
@@ -224,6 +285,8 @@ export function VoiceTab({
             placeholder={
               sourceFilter === "local"
                 ? "Filter offline narrator voices..."
+                : sourceFilter === "expressive"
+                ? "Filter expressive narrator voices..."
                 : "Filter online narrator voices..."
             }
             className="w-full h-8.5 pl-8.5 pr-3 rounded-lg bg-[#121215] border border-zinc-800 text-xs text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-amber-500/60"
@@ -260,6 +323,8 @@ export function VoiceTab({
                 ? "Could not reach Online Edge TTS voices (offline)."
                 : sourceFilter === "local" && localCount === 0
                 ? "Local voice models not installed yet. Run scripts/download_local_voices.ps1."
+                : sourceFilter === "expressive" && expressiveCount === 0
+                ? "No expressive voices connected yet."
                 : "No matching voices found."}
             </span>
             {sourceFilter === "online" && onlineCount === 0 && (
@@ -395,83 +460,16 @@ export function VoiceTab({
           </button>
         </div>
 
-        {/* Auto-Detected Character Cast Panel */}
-        {detectedCharacters.length > 0 && (
-          <div className="rounded-xl border border-zinc-800/90 bg-[#121215] p-2 space-y-1.5">
-            <div className="flex items-center justify-between text-[11px]">
-              <span className="text-zinc-200 font-medium inline-flex items-center gap-1.5">
-                <Users className="w-3.5 h-3.5 text-amber-400" />
-                Character Cast ({detectedCharacters.length})
-              </span>
-              <button
-                type="button"
-                onClick={() => update({ auto_cast_voices: !autoCastVoices })}
-                className={`px-2 py-0.5 rounded-md border text-[10px] font-medium transition-colors cursor-pointer ${
-                  autoCastVoices
-                    ? "border-amber-500/70 bg-amber-500/15 text-amber-300"
-                    : "border-zinc-700 bg-[#18181B] text-zinc-400"
-                }`}
-              >
-                Auto-Cast: {autoCastVoices ? "On" : "Off"}
-              </button>
-            </div>
-
-            <div className="space-y-1 max-h-[96px] overflow-y-auto pr-0.5">
-              {detectedCharacters.map((ch) => {
-                const manualVoice = charMap[ch.name];
-                const effectiveVoice =
-                  manualVoice || (autoCastVoices ? ch.suggested_voice : settings.voice);
-
-                return (
-                  <div
-                    key={ch.name}
-                    className="flex items-center gap-1.5 text-[11px] bg-[#18181B] border border-zinc-800/80 rounded-lg px-2 py-1"
-                  >
-                    <span
-                      className={`w-4 h-4 rounded text-[9px] font-bold flex items-center justify-center shrink-0 ${
-                        ch.gender === "female"
-                          ? "bg-amber-500/20 text-amber-300"
-                          : ch.gender === "male"
-                          ? "bg-sky-500/20 text-sky-300"
-                          : "bg-zinc-700/60 text-zinc-400"
-                      }`}
-                      title={`Detected: ${ch.gender}`}
-                    >
-                      {ch.gender === "female" ? "F" : ch.gender === "male" ? "M" : "?"}
-                    </span>
-
-                    <span className="text-zinc-100 font-medium truncate max-w-[74px]" title={ch.name}>
-                      {ch.name}
-                    </span>
-
-                    <select
-                      value={effectiveVoice}
-                      onChange={(e) => setCharacterVoice(ch.name, e.target.value)}
-                      className="flex-1 min-w-0 h-6 px-1.5 rounded bg-[#0E0E10] border border-zinc-700/80 text-[10.5px] text-zinc-200 focus:outline-none focus:border-amber-500 cursor-pointer"
-                    >
-                      <option value={settings.voice}>Narrator (Default)</option>
-                      {castVoiceOptions.map((v) => (
-                        <option key={v.short_name} value={v.short_name}>
-                          {v.display_name.split("(")[0].trim()}
-                          {v.source === "local" ? " [Local]" : ""}
-                        </option>
-                      ))}
-                    </select>
-
-                    <button
-                      type="button"
-                      onClick={() => onTogglePreview(effectiveVoice, `${ch.name}: ${ch.sample_line}`)}
-                      disabled={previewState === "loading"}
-                      title={`Preview ${ch.name}'s voice`}
-                      className="w-6 h-6 rounded bg-zinc-800 hover:bg-zinc-700 text-amber-400 flex items-center justify-center shrink-0 cursor-pointer disabled:opacity-50"
-                    >
-                      <Play className="w-2.5 h-2.5 fill-current ml-0.5" />
-                    </button>
-                  </div>
-                );
-              })}
-            </div>
-          </div>
+        {expressiveProsody && (
+          <SliderRow
+            label="Emotion strength"
+            value={settings.emotion_strength ?? 1}
+            display={(settings.emotion_strength ?? 1) <= 0.05 ? "Flat" : `${Math.round((settings.emotion_strength ?? 1) * 100)}%`}
+            min={0}
+            max={2}
+            step={0.1}
+            onChange={(v) => update({ emotion_strength: v })}
+          />
         )}
       </div>
     </div>

@@ -4,7 +4,7 @@ import re
 from dataclasses import dataclass
 from typing import Literal, Optional
 
-from backend.models import DetectedCharacter, VoiceInfo, VoiceSettings
+from backend.models import DetectedCharacter, ScriptLine, VoiceInfo, VoiceSettings
 
 EmotionTag = Literal["neutral", "excited", "teasing", "somber", "angry", "questioning"]
 GenderGuess = Literal["male", "female", "unknown"]
@@ -196,6 +196,12 @@ def split_into_paragraphs(text: str) -> list[str]:
     return paragraphs
 
 
+_SAID_RE = re.compile(
+    r"\b(?:said|says|asked|replied|answered|added|whispered|shouted|yelled|cried|muttered|murmured|continued|"
+    r"قال|قالت|سأل|سألت|أجاب|أجابت|رد|ردت|صاح|صاحت|صرخ|صرخت|همس|همست|أضاف|أضافت|تمتم|تمتمت|هتف|هتفت)\b"
+)
+
+
 def parse_speaker_prefix(paragraph: str) -> tuple[Optional[str], str, str]:
     """
     Detect a light-novel speaker prefix like:
@@ -218,6 +224,9 @@ def parse_speaker_prefix(paragraph: str) -> tuple[Optional[str], str, str]:
         return None, "", paragraph
 
     lower_name = raw_name.lower()
+    # 'Sarah said: "..."' and its Arabic form introduce a quote; they are narration, not a label
+    if _SAID_RE.search(lower_name):
+        return None, "", paragraph
     if lower_name in _NON_SPEAKER_LABELS:
         return None, "", paragraph
     if any(lower_name.startswith(f"{lbl} ") for lbl in ("chapter", "part", "act", "scene", "volume", "vol", "book", "note", "arc", "episode", "day")):
@@ -379,6 +388,26 @@ def parse_novel_paragraph(
     )
 
 
+def is_known_first_name(name: str) -> bool:
+    return any(part in _FEMALE_NAMES or part in _MALE_NAMES for part in name.lower().split())
+
+
+def apply_pronunciations(text: str, pronunciations: dict[str, str]) -> str:
+    """Swap written words for how they should be spoken. Longest entries win."""
+    entries = {k.strip().lower(): v.strip() for k, v in pronunciations.items() if k.strip() and v.strip()}
+    if not entries:
+        return text
+    pattern = "|".join(re.escape(k) for k in sorted(entries, key=len, reverse=True))
+    return re.sub(rf"(?<!\w)(?:{pattern})(?!\w)", lambda m: entries[m.group(0).lower()], text, flags=re.IGNORECASE)
+
+
+def prepare_speech_text(text: str, settings: VoiceSettings) -> str:
+    """Everything between the written page and what the voice is asked to say."""
+    return apply_pronunciations(
+        normalize_novel_text_for_tts(text, enabled=settings.normalize_novel_text), settings.pronunciations
+    )
+
+
 def guess_character_gender(name: str, full_chapter_text: str) -> GenderGuess:
     """Offline character gender inference via name bank, honorifics, and chapter pronoun context."""
     parts = [p.strip().lower() for p in re.split(r"[\s\-]+", name) if p.strip()]
@@ -491,33 +520,27 @@ def analyze_chapter_characters(
     if not normalized:
         return [], 0, 0
 
-    raw_paras = split_into_paragraphs(normalized)
-    speaker_counts: dict[str, int] = {}
-    speaker_samples: dict[str, str] = {}
-    speaker_order: list[str] = []
-    dialogue_lines = 0
+    from backend.services.script import build_script
 
-    for para in raw_paras:
-        speaker, _, body = parse_speaker_prefix(para)
-        if speaker:
-            dialogue_lines += 1
-            if speaker not in speaker_counts:
-                speaker_counts[speaker] = 0
-                speaker_samples[speaker] = body[:90]
-                speaker_order.append(speaker)
-            speaker_counts[speaker] += 1
+    lines = build_script(normalized)
+    chars = detect_cast(lines, normalized, narrator_voice, available_voices)
+    dialogue_lines = sum(1 for line in lines if line.kind == "dialogue")
+    return chars, dialogue_lines, len(split_into_paragraphs(normalized))
 
-    chars: list[DetectedCharacter] = []
-    for name in speaker_order:
-        gender = guess_character_gender(name, normalized)
-        chars.append(
-            DetectedCharacter(
-                name=name,
-                gender=gender,
-                line_count=speaker_counts[name],
-                sample_line=speaker_samples[name],
-            )
+
+def detect_cast(
+    lines: list[ScriptLine],
+    text: str,
+    narrator_voice: str,
+    available_voices: list[VoiceInfo],
+) -> list[DetectedCharacter]:
+    """Everyone who speaks in a script, with a suggested voice each."""
+    from backend.services.script import script_characters
+
+    chars = [
+        DetectedCharacter(
+            name=name, gender=guess_character_gender(name, text), line_count=count, sample_line=sample
         )
-
-    chars = auto_assign_character_voices(chars, narrator_voice, available_voices)
-    return chars, dialogue_lines, len(raw_paras)
+        for name, count, sample in script_characters(lines)
+    ]
+    return auto_assign_character_voices(chars, narrator_voice, available_voices)
