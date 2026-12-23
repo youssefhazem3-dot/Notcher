@@ -29,6 +29,15 @@ def find_ffprobe() -> Optional[str]:
     return shutil.which("ffprobe")
 
 
+def escape_ffmpeg_filter_path(path: Path) -> str:
+    """Escape Windows path for FFmpeg libass filter arguments (e.g. C\\:/dir/file.ass)."""
+    posix = path.resolve().as_posix()
+    posix = posix.replace("\\", "/")
+    posix = posix.replace(":", r"\:")
+    posix = posix.replace("'", r"\'")
+    return posix
+
+
 def build_h264_codec_args(
     use_qsv: bool,
     quality: int = 18,

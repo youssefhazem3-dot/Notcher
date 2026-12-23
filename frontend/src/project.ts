@@ -9,6 +9,7 @@ import type {
   VoiceInfo,
   VoiceSettings,
 } from "./types";
+import { withEffects } from "./utils/effects";
 import { voiceSourceOf } from "./utils/story";
 
 export const DEFAULT_VOICE: VoiceSettings = {
@@ -70,7 +71,9 @@ export const newChapter = (title = "", text = ""): Chapter => ({
 
 /** Fills anything an older or partial save is missing. */
 export function completeProject(p: Partial<Project>, fallback: Partial<ProjectData> = {}): ProjectData {
-  const chapters = (p.chapters?.length ? p.chapters : [newChapter()]).map((c) => ({ ...newChapter(), ...c }));
+  const chapters = (p.chapters?.length ? p.chapters : [newChapter()]).map((c) => ({
+    ...newChapter(), ...c, media_items: (c.media_items ?? []).map(withEffects),
+  }));
   return {
     chapters,
     current_chapter: chapters.some((c) => c.id === p.current_chapter) ? p.current_chapter! : chapters[0].id,
@@ -82,6 +85,7 @@ export function completeProject(p: Partial<Project>, fallback: Partial<ProjectDa
     aspect_ratio: p.aspect_ratio ?? fallback.aspect_ratio ?? "auto",
     media_fit_mode: p.media_fit_mode ?? fallback.media_fit_mode ?? "loop",
     media_transition: p.media_transition ?? fallback.media_transition ?? "cut",
+    transition_duration: p.transition_duration ?? fallback.transition_duration ?? 0.6,
     sync_scenes: p.sync_scenes ?? true,
     seed: p.seed ?? 1 + Math.floor(Math.random() * 900_000),
   };

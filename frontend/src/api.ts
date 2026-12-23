@@ -155,6 +155,13 @@ export const api = {
 
   thumbnailUrl: (videoPath: string) => `/api/media/thumbnail?path=${encodeURIComponent(videoPath)}`,
 
+  mediaFocus: (path: string) => jsonFetch<[number, number][]>(`/api/media/focus?path=${encodeURIComponent(path)}`),
+  /** A picture with a color look applied, exactly as exported. */
+  styledUrl: (path: string, look: string, strength: number, size = 1600) =>
+    `/api/media/styled?path=${encodeURIComponent(path)}&look=${look}&strength=${strength.toFixed(2)}&size=${size}`,
+  overlayUrl: (name: string, shape: string, still = false) =>
+    `/api/media/overlay/${name}?shape=${shape}${still ? "&still=true" : ""}`,
+
   startRender: (payload: {
     title: string;
     text: string;

@@ -4,7 +4,27 @@ export type OutputQuality = "auto_1080p" | "original" | "720p" | "1080p" | "1440
 export type AspectPreset = "auto" | "16:9" | "9:16" | "1:1" | "4:5";
 export type MediaKind = "video" | "image";
 export type MediaFitMode = "loop" | "stretch" | "hold_last";
-export type MediaTransition = "cut" | "crossfade";
+export type MediaTransition =
+  | "cut" | "crossfade" | "dip_black" | "flash" | "dissolve" | "blur" | "zoom" | "slide" | "rise" | "wipe" | "circle"
+  | "clock" | "pixels" | "mix";
+export type Motion =
+  | "none" | "director" | "zoom_in" | "zoom_out" | "pan_left" | "pan_right" | "pan_up" | "pan_down" | "drift" | "orbit"
+  | "spiral" | "tilt3d" | "handheld" | "dutch" | "heartbeat" | "punch" | "quake";
+export type Look =
+  | "none" | "cinematic" | "vivid" | "golden" | "dream" | "memory" | "vintage" | "noir" | "moonlight" | "frost" | "neon"
+  | "horror" | "blood";
+export type Overlay =
+  | "none" | "dust" | "embers" | "magic" | "fireflies" | "sparkles" | "bokeh" | "snow" | "rain" | "storm" | "fog"
+  | "sakura" | "leaves" | "light_rays" | "light_leak" | "speed_lines" | "film";
+
+/** What happens to a picture or clip while it is on screen. */
+export interface PictureEffects {
+  motion: Motion;
+  motion_strength: number;
+  look: Look;
+  overlay: Overlay;
+  fx_strength: number;
+}
 export type TextProviderKind = "builtin" | "ollama" | "gemini" | "openai_compat";
 export type ImageProviderKind =
   | "auto_free"
@@ -137,6 +157,7 @@ export interface ProjectData {
   aspect_ratio: AspectPreset;
   media_fit_mode: MediaFitMode;
   media_transition: MediaTransition;
+  transition_duration: number;
   sync_scenes: boolean;
   seed: number;
 }
@@ -189,25 +210,23 @@ export interface VideoInfo {
   suggested_font_size: number;
 }
 
-export interface MediaTimelineItem {
+export interface MediaTimelineItem extends PictureEffects {
   id: string;
   info: VideoInfo;
   duration: number;
   trim_start: number;
   trim_end?: number | null;
-  ken_burns: boolean;
   paragraph_start?: number | null;
   paragraph_end?: number | null;
 }
 
-export interface MediaTimelinePayloadItem {
+export interface MediaTimelinePayloadItem extends PictureEffects {
   id: string;
   path: string;
   media_type: MediaKind;
   duration: number;
   trim_start: number;
   trim_end?: number | null;
-  ken_burns: boolean;
   paragraph_start?: number | null;
   paragraph_end?: number | null;
 }

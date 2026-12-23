@@ -3,20 +3,23 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import mimetypes
+import os
 import subprocess
 import tempfile
+import uuid
 from pathlib import Path
 
 from fastapi import APIRouter, File, Form, HTTPException, Query, Request, Response, UploadFile
-from fastapi.responses import StreamingResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel
 
 from PIL import Image, ImageOps
 
-from backend.models import VideoInfo
+from backend.models import Look, Overlay, VideoInfo
 from backend.services.ffmpeg_locator import SUBPROCESS_NO_WINDOW, find_ffmpeg
 from backend.services.projects import media_dir
 from backend.services.video_probe import is_image_path, probe_video_info
+from backend.services.visual_effects import FX_DIR, apply_look, find_focus, overlay_file, overlay_still
 
 router = APIRouter(prefix="/media", tags=["media"])
 
@@ -188,3 +191,50 @@ async def media_thumbnail(path: str = Query(...)) -> Response:
                 raise HTTPException(status_code=500, detail="Could not extract video thumbnail")
 
     return Response(content=thumb_path.read_bytes(), media_type="image/jpeg")
+
+
+@router.get("/focus")
+def media_focus(path: str = Query(...)) -> list[tuple[float, float]]:
+    """The spots in a picture the moving camera visits."""
+    if not is_image_path(Path(path)) or not Path(path).is_file():
+        return []
+    try:
+        with Image.open(path) as img:
+            return find_focus(ImageOps.exif_transpose(img))
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Could not read this picture: {exc}")
+
+
+@router.get("/styled")
+def styled_image(path: str, look: Look, strength: float = Query(1.0, ge=0.25, le=1.5), size: int = Query(1600, ge=64, le=2400)):
+    """A picture with a color look applied, as the export will show it."""
+    target = Path(path)
+    if not is_image_path(target) or not target.is_file():
+        raise HTTPException(status_code=404, detail="Picture not found")
+    stat = target.stat()
+    key = hashlib.md5(f"{target.resolve()}:{stat.st_mtime_ns}:{stat.st_size}:{look}:{strength:.2f}:{size}".encode()).hexdigest()
+    cached = FX_DIR / "styled" / f"{key}.jpg"
+    if not cached.exists():
+        try:
+            with Image.open(target) as img:
+                im = ImageOps.exif_transpose(img).convert("RGB")
+            im.thumbnail((size, size), Image.Resampling.LANCZOS)
+            cached.parent.mkdir(parents=True, exist_ok=True)
+            part = cached.with_suffix(f".{uuid.uuid4().hex[:6]}.jpg")
+            apply_look(im, look, strength).save(part, quality=90)
+            os.replace(part, cached)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Could not recolor this picture: {exc}")
+    return FileResponse(cached, media_type="image/jpeg", headers={"Cache-Control": "max-age=3600"})
+
+
+@router.get("/overlay/{name}")
+def overlay_preview(name: Overlay, shape: str = "landscape", still: bool = False):
+    """An atmosphere loop on black, blended over the preview by the browser."""
+    try:
+        file = overlay_still(name) if still else overlay_file(name, shape)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except RuntimeError as exc:
+        raise HTTPException(status_code=500, detail=str(exc))
+    return FileResponse(file, headers={"Cache-Control": "max-age=3600"})

@@ -24,6 +24,7 @@ import {
   withCast,
 } from "./project";
 import { useRenderQueue } from "./useRenderQueue";
+import { defaultEffects } from "./utils/effects";
 import { estimateNarrationSeconds, scenesToTimelineItems } from "./utils/media";
 import { castColors, isExpressiveVoice, paragraphMapper, profilesInScene, voiceSourceOf } from "./utils/story";
 import type {
@@ -123,6 +124,7 @@ export default function App() {
   const [aspectRatio, setAspectRatio] = useState<AspectPreset>("auto");
   const [mediaFitMode, setMediaFitMode] = useState<MediaFitMode>("loop");
   const [mediaTransition, setMediaTransition] = useState<MediaTransition>("cut");
+  const [transitionSec, setTransitionSec] = useState(0.6);
   const [syncScenes, setSyncScenes] = useState(true);
   const [seed, setSeed] = useState(1);
 
@@ -282,6 +284,7 @@ export default function App() {
     aspect_ratio: aspectRatio,
     media_fit_mode: mediaFitMode,
     media_transition: mediaTransition,
+    transition_duration: transitionSec,
     sync_scenes: syncScenes,
     seed,
   };
@@ -327,6 +330,7 @@ export default function App() {
     setAspectRatio(d.aspect_ratio);
     setMediaFitMode(d.media_fit_mode);
     setMediaTransition(d.media_transition);
+    setTransitionSec(d.transition_duration);
     setSyncScenes(d.sync_scenes);
     setSeed(d.seed);
     setCharacters([]);
@@ -350,7 +354,7 @@ export default function App() {
     return () => window.clearTimeout(t);
   }, [
     project, chapters, chapterId, voiceSettings, autoCast, captionSettings, music, profiles, aspectRatio, mediaFitMode,
-    mediaTransition, syncScenes, seed, flushSave,
+    mediaTransition, transitionSec, syncScenes, seed, flushSave,
   ]);
   useEffect(() => {
     window.addEventListener("pagehide", flushSave);
@@ -802,7 +806,7 @@ export default function App() {
           duration: isImg ? 6.0 : Math.max(0.5, Number((info.duration || 6.0).toFixed(1))),
           trim_start: 0,
           trim_end: null,
-          ken_burns: isImg,
+          ...defaultEffects(isImg),
         };
       });
       if (chapterRef.current.media_items.length === 0) {
@@ -893,11 +897,20 @@ export default function App() {
   const handleApplyAIScenesToTimeline = useCallback(
     (items: MediaTimelineItem[], mode: "replace" | "append") => {
       if (items.length === 0) return;
-      setMediaItems((prev) => (mode === "replace" ? items : [...prev, ...items]));
+      setMediaItems((prev) => {
+        if (mode === "append") return [...prev, ...items];
+        // A redrawn picture keeps the effects chosen for it
+        return items.map((it) => {
+          const old = prev.find((p) => p.id === it.id);
+          if (!old) return it;
+          const { motion, motion_strength, look, overlay, fx_strength } = old;
+          return { ...it, motion, motion_strength, look, overlay, fx_strength };
+        });
+      });
       setSelectedMediaId((cur) => cur || items[0].id);
       setMediaFitMode("stretch");
       if (items.length > 1) {
-        setMediaTransition("crossfade");
+        setMediaTransition((cur) => (cur === "cut" ? "crossfade" : cur));
       }
     },
     [setMediaItems]
@@ -1070,13 +1083,17 @@ export default function App() {
       duration: it.duration,
       trim_start: it.trim_start,
       trim_end: it.trim_end ?? null,
-      ken_burns: it.ken_burns,
+      motion: it.motion,
+      motion_strength: it.motion_strength,
+      look: it.look,
+      overlay: it.overlay,
+      fx_strength: it.fx_strength,
       paragraph_start: it.paragraph_start ?? null,
       paragraph_end: it.paragraph_end ?? null,
     })),
     media_fit_mode: mediaFitMode,
     media_transition: mediaTransition,
-    transition_duration: 0.4,
+    transition_duration: transitionSec,
     output_path: outputPath,
     output_quality: outputQuality,
     aspect_ratio: aspectRatio,
@@ -1325,6 +1342,10 @@ export default function App() {
                   selectedMediaId={selectedMediaId}
                   mediaFitMode={mediaFitMode}
                   mediaTransition={mediaTransition}
+                  transitionSec={transitionSec}
+                  onChangeTransitionSec={setTransitionSec}
+                  onReplaceItems={setMediaItems}
+                  script={shownScript}
                   outputQuality={outputQuality}
                   aspectRatio={aspectRatio}
                   estimatedAudioSec={estimatedAudioSec}
@@ -1390,6 +1411,7 @@ export default function App() {
             selectedMediaId={selectedMediaId}
             mediaFitMode={mediaFitMode}
             mediaTransition={mediaTransition}
+            transitionSec={transitionSec}
             outputQuality={outputQuality}
             aspectRatio={aspectRatio}
             voiceSettings={voiceSettings}

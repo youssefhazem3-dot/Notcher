@@ -89,7 +89,7 @@ export const canSync = (items: MediaTimelineItem[]) =>
   items.length > 1 && items.every((it) => it.paragraph_start != null);
 
 /** When each picture appears during the previewed narration (mirrors media_timeline.py). */
-export function syncedSpans(items: MediaTimelineItem[], narration: NarrationStatus): TimelineSpan[] {
+export function syncedSpans(items: MediaTimelineItem[], narration: NarrationStatus, overlap: number): TimelineSpan[] {
   const starts = new Map<number, number>();
   for (const l of narration.lines) if (!starts.has(l.paragraph)) starts.set(l.paragraph, l.start);
   const last = Math.max(0, ...starts.keys());
@@ -100,7 +100,9 @@ export function syncedSpans(items: MediaTimelineItem[], narration: NarrationStat
     while (!starts.has(p) && p < last) p += 1;
     begin.push(i === 0 ? 0 : Math.max(starts.get(p) ?? 0, begin[i - 1] + 1.2));
   });
-  return ordered.map((item, i) => ({ item, start: begin[i], end: begin[i + 1] ?? Math.max(narration.duration, begin[i] + 1.2) }));
+  return ordered.map((item, i) => ({
+    item, start: begin[i], end: i + 1 < begin.length ? begin[i + 1] + overlap : Math.max(narration.duration, begin[i] + 1.2),
+  }));
 }
 
 export interface CaptionBatch {

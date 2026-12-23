@@ -11,7 +11,22 @@ AspectPreset = Literal["auto", "16:9", "9:16", "1:1", "4:5"]
 RenderState = Literal["queued", "tts", "captions", "rendering", "done", "cancelled", "error"]
 MediaKind = Literal["video", "image"]
 MediaFitMode = Literal["loop", "stretch", "hold_last"]
-MediaTransition = Literal["cut", "crossfade"]
+MediaTransition = Literal[
+    "cut", "crossfade", "dip_black", "flash", "dissolve", "blur", "zoom", "slide", "rise", "wipe", "circle", "clock",
+    "pixels", "mix",
+]
+Motion = Literal[
+    "none", "director", "zoom_in", "zoom_out", "pan_left", "pan_right", "pan_up", "pan_down", "drift", "orbit",
+    "spiral", "tilt3d", "handheld", "dutch", "heartbeat", "punch", "quake",
+]
+Look = Literal[
+    "none", "cinematic", "vivid", "golden", "dream", "memory", "vintage", "noir", "moonlight", "frost", "neon",
+    "horror", "blood",
+]
+Overlay = Literal[
+    "none", "dust", "embers", "magic", "fireflies", "sparkles", "bokeh", "snow", "rain", "storm", "fog", "sakura",
+    "leaves", "light_rays", "light_leak", "speed_lines", "film",
+]
 TextProviderKind = Literal["builtin", "ollama", "gemini", "openai_compat"]
 ImageProviderKind = Literal["auto_free", "pollinations", "cloudflare", "gemini_image", "openai_image", "huggingface", "a1111"]
 VisualStylePreset = Literal["anime_ln", "dark_fantasy", "cinematic", "manga_ink", "watercolor", "custom"]
@@ -68,7 +83,12 @@ class MediaTimelineItem(BaseModel):
     duration: float = Field(default=6.0, gt=0.2, le=7200.0)
     trim_start: float = Field(default=0.0, ge=0.0)
     trim_end: Optional[float] = Field(default=None, ge=0.0)
-    ken_burns: bool = True
+    # None picks for the caller: a moving camera for pictures, none for clips that already move
+    motion: Optional[Motion] = None
+    motion_strength: float = Field(default=1.0, ge=0.25, le=2.0)
+    look: Look = "none"
+    overlay: Overlay = "none"
+    fx_strength: float = Field(default=1.0, ge=0.25, le=1.5)
     # Set on AI scenes: which narrated paragraphs this visual belongs to
     paragraph_start: Optional[int] = Field(default=None, ge=0)
     paragraph_end: Optional[int] = Field(default=None, ge=0)

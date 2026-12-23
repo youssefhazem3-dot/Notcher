@@ -202,7 +202,7 @@ def test_e2e_multi_voice_offline_novel_render(tmp_path: Path):
     # Run real synthesis + full MP4 render
     req = RenderRequest(
         text=chapter,
-        media_items=[MediaTimelineItem(id="s1", path=str(img), media_type="image", duration=6.0, ken_burns=True)],
+        media_items=[MediaTimelineItem(id="s1", path=str(img), media_type="image", duration=6.0)],
         media_fit_mode="stretch",
         output_path=str(out_mp4),
         output_quality="720p",

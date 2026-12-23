@@ -14,6 +14,8 @@ import type {
   ScriptLine,
   VoiceSettings,
 } from "../types";
+import { TRANSITIONS } from "../utils/effects";
+import { SceneStage } from "./SceneStage";
 import { EMOTION_LOOK, batchWords, canSync, speakerColor, syncedSpans, type ColorMap } from "../utils/story";
 import {
   CAPTION_FONT_SCALE,
@@ -32,6 +34,7 @@ interface PreviewStageProps {
   selectedMediaId: string | null;
   mediaFitMode: MediaFitMode;
   mediaTransition: MediaTransition;
+  transitionSec: number;
   outputQuality: OutputQuality;
   aspectRatio: AspectPreset;
   voiceSettings: VoiceSettings;
@@ -122,6 +125,7 @@ export function PreviewStage({
   selectedMediaId,
   mediaFitMode,
   mediaTransition,
+  transitionSec,
   outputQuality,
   aspectRatio,
   voiceSettings,
@@ -145,7 +149,6 @@ export function PreviewStage({
   onActiveLine,
 }: PreviewStageProps) {
   const stageRef = useRef<HTMLDivElement | null>(null);
-  const videoRef = useRef<HTMLVideoElement | null>(null);
   const [stageSize, setStageSize] = useState({ w: 600, h: 360 });
   const [dragOver, setDragOver] = useState(false);
   const [animateCaptions, setAnimateCaptions] = useState(true);
@@ -195,10 +198,10 @@ export function PreviewStage({
   }, [seekRequest]);
 
   const { spans, totalDuration } = useMemo(() => {
-    const plain = computeTimelineSpans(mediaItems, mediaTransition);
+    const plain = computeTimelineSpans(mediaItems, mediaTransition, transitionSec);
     if (!following || !ready) return plain;
     if (syncScenes && canSync(mediaItems)) {
-      return { spans: syncedSpans(mediaItems, ready), totalDuration: ready.duration };
+      return { spans: syncedSpans(mediaItems, ready, mediaTransition === "cut" ? 0 : transitionSec), totalDuration: ready.duration };
     }
     if (mediaFitMode === "stretch" && plain.totalDuration > 0) {
       const k = ready.duration / plain.totalDuration;
@@ -208,7 +211,7 @@ export function PreviewStage({
       };
     }
     return plain;
-  }, [following, ready, mediaItems, mediaTransition, mediaFitMode, syncScenes]);
+  }, [following, ready, mediaItems, mediaTransition, transitionSec, mediaFitMode, syncScenes]);
   const clock = !following
     ? timelineTime
     : totalDuration <= 0
@@ -288,30 +291,6 @@ export function PreviewStage({
   const localProgress = activeItem
     ? Math.min(1, localOffset / Math.max(0.5, activeSpanInfo!.span.end - activeSpanInfo!.span.start))
     : 0;
-  const activeIsImage = activeItem ? (activeItem.info.media_type ?? "video") === "image" : false;
-
-  // Sync HTML5 video play/pause & trim_start whenever active video changes
-  useEffect(() => {
-    const vid = videoRef.current;
-    if (!vid || !activeItem || activeIsImage) return;
-    const targetStart = activeItem.trim_start || 0;
-    const applyStart = () => {
-      if (Math.abs(vid.currentTime - targetStart) > 0.6) {
-        try {
-          vid.currentTime = targetStart;
-        } catch {
-          // ignore if metadata not yet loaded
-        }
-      }
-      if (moving) {
-        vid.play().catch(() => {});
-      } else {
-        vid.pause();
-      }
-    };
-    applyStart();
-  }, [moving, activeItem?.id, activeItem?.info.path, activeItem?.trim_start, activeIsImage]);
-
   // If title gets cleared while viewing Title Card, switch back to Captions automatically
   useEffect(() => {
     if (!hasTitle && previewMode === "title") {
@@ -455,7 +434,7 @@ export function PreviewStage({
     if (vids > 0) parts.push(`${vids} ${vids === 1 ? "video" : "videos"}`);
     return {
       title: `${mediaItems.length} visuals (${parts.join(", ")})`,
-      subtitle: `${spec.w}×${spec.h} • ${formatTimecode(totalDuration)} sequence • ${fitLabel} • ${mediaTransition === "crossfade" ? "Fade" : "Cut"}`,
+      subtitle: `${spec.w}×${spec.h} • ${formatTimecode(totalDuration)} sequence • ${fitLabel} • ${TRANSITIONS.find((t) => t.id === mediaTransition)?.label}`,
     };
   }, [mediaItems, mediaFitMode, mediaTransition, spec, totalDuration]);
 
@@ -480,48 +459,16 @@ export function PreviewStage({
           className="relative rounded-xl overflow-hidden bg-[#0B0B0D] shadow-[0_12px_40px_rgba(0,0,0,0.65)] ring-1 ring-white/8 transition-all duration-150"
         >
           {activeItem ? (
-            <div className="relative w-full h-full overflow-hidden">
-              {activeIsImage ? (
-                <img
-                  key={activeItem.id}
-                  src={api.streamUrl(activeItem.info.path)}
-                  alt={activeItem.info.filename}
-                  style={{
-                    transform: activeItem.ken_burns
-                      ? `scale(${(1 + 0.07 * localProgress).toFixed(4)})`
-                      : "scale(1)",
-                    transition: "transform 120ms linear",
-                  }}
-                  className="w-full h-full object-cover select-none pointer-events-none"
-                />
-              ) : (
-                <video
-                  ref={videoRef}
-                  key={`${activeItem.id}-${activeItem.info.path}`}
-                  src={api.streamUrl(activeItem.info.path)}
-                  autoPlay={moving}
-                  loop
-                  muted
-                  playsInline
-                  onLoadedData={(e) => {
-                    if (activeItem.trim_start > 0) {
-                      try {
-                        e.currentTarget.currentTime = activeItem.trim_start;
-                      } catch {
-                        // ignore
-                      }
-                    }
-                    if (!moving) e.currentTarget.pause();
-                  }}
-                  disablePictureInPicture
-                  disableRemotePlayback
-                  controlsList="nodownload noplaybackrate noremoteplayback"
-                  className="w-full h-full object-cover select-none pointer-events-none"
-                />
-              )}
-              {/* Transparent shield stops browser hover overlays */}
-              <div className="absolute inset-0" />
-            </div>
+            <SceneStage
+              spans={spans}
+              index={activeIndex}
+              time={clock}
+              moving={moving}
+              transition={mediaTransition}
+              transitionSec={transitionSec}
+              w={Math.round(frameW)}
+              h={Math.round(frameH)}
+            />
           ) : (
             <button
               type="button"

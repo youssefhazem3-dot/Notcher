@@ -61,8 +61,8 @@ def test_timeline_fit_modes(tmp_path: Path):
     img2 = _make_test_image(tmp_path / "b.png", (1280, 720), (60, 30, 30))
 
     items = [
-        MediaTimelineItem(id="1", path=str(img1), media_type="image", duration=2.0, ken_burns=True),
-        MediaTimelineItem(id="2", path=str(img2), media_type="image", duration=2.0, ken_burns=False),
+        MediaTimelineItem(id="1", path=str(img1), media_type="image", duration=2.0),
+        MediaTimelineItem(id="2", path=str(img2), media_type="image", duration=2.0, motion="none"),
     ]
 
     # 1) Stretch mode expands 4s total images to cover 10s audio
@@ -118,9 +118,9 @@ def test_e2e_mixed_image_video_timeline_render(tmp_path: Path):
         title="Mixed Media Test",
         text="He stepped through the frost-covered gate and watched the lantern flicker.\n\nFootsteps echoed behind the archway.",
         media_items=[
-            MediaTimelineItem(id="m1", path=str(img1), media_type="image", duration=1.8, ken_burns=True),
+            MediaTimelineItem(id="m1", path=str(img1), media_type="image", duration=1.8),
             MediaTimelineItem(id="m2", path=str(vid1), media_type="video", duration=1.6, trim_start=0.5),
-            MediaTimelineItem(id="m3", path=str(img2), media_type="image", duration=1.8, ken_burns=False),
+            MediaTimelineItem(id="m3", path=str(img2), media_type="image", duration=1.8, motion="none"),
         ],
         media_fit_mode="loop",
         media_transition="crossfade",

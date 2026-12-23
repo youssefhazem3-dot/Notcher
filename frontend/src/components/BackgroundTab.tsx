@@ -11,7 +11,10 @@ import {
   VolumeX,
 } from "lucide-react";
 import { useMemo } from "react";
+import { MOTIONS, TRANSITIONS, matchStory, surprise } from "../utils/effects";
 import { canSync } from "../utils/story";
+import { EffectsPanel } from "./EffectsPanel";
+import { fieldClass } from "./ui";
 import { api } from "../api";
 import type {
   AspectPreset,
@@ -19,6 +22,7 @@ import type {
   MediaTimelineItem,
   MediaTransition,
   OutputQuality,
+  ScriptLine,
 } from "../types";
 import {
   computeOutputSpec,
@@ -31,6 +35,10 @@ interface BackgroundTabProps {
   selectedMediaId: string | null;
   mediaFitMode: MediaFitMode;
   mediaTransition: MediaTransition;
+  transitionSec: number;
+  onChangeTransitionSec: (v: number) => void;
+  onReplaceItems: (change: (items: MediaTimelineItem[]) => MediaTimelineItem[]) => void;
+  script: ScriptLine[];
   outputQuality: OutputQuality;
   aspectRatio: AspectPreset;
   estimatedAudioSec: number;
@@ -76,6 +84,10 @@ export function BackgroundTab({
   selectedMediaId,
   mediaFitMode,
   mediaTransition,
+  transitionSec,
+  onChangeTransitionSec,
+  onReplaceItems,
+  script,
   outputQuality,
   aspectRatio,
   estimatedAudioSec,
@@ -94,10 +106,11 @@ export function BackgroundTab({
   onChangeAspect,
 }: BackgroundTabProps) {
   const primaryMedia = mediaItems[0]?.info ?? null;
+  const selected = mediaItems.find((it) => it.id === selectedMediaId) ?? mediaItems[0];
   const spec = computeOutputSpec(primaryMedia, outputQuality, aspectRatio);
   const { spans, totalDuration } = useMemo(
-    () => computeTimelineSpans(mediaItems, mediaTransition),
-    [mediaItems, mediaTransition]
+    () => computeTimelineSpans(mediaItems, mediaTransition, transitionSec),
+    [mediaItems, mediaTransition, transitionSec]
   );
 
   const synced = syncScenes && canSync(mediaItems);
@@ -313,17 +326,9 @@ export function BackgroundTab({
                             <ImageIcon className="w-3 h-3 text-amber-400" />
                             {item.info.width}×{item.info.height}
                           </span>
-                          <button
-                            type="button"
-                            onClick={() => onUpdateItem(item.id, { ken_burns: !item.ken_burns })}
-                            className={`px-2 py-0.5 rounded-md border text-[10.5px] font-medium transition-colors cursor-pointer ${
-                              item.ken_burns
-                                ? "border-amber-500/70 bg-amber-500/15 text-amber-300"
-                                : "border-zinc-700 bg-[#0E0E10] text-zinc-400"
-                            }`}
-                          >
-                            Slow Zoom: {item.ken_burns ? "On" : "Off"}
-                          </button>
+                          <span className="text-[10.5px] text-zinc-400">
+                            Camera: <span className="text-amber-300">{MOTIONS.find((m) => m.id === item.motion)?.label}</span>
+                          </span>
                         </div>
                       ) : (
                         <div className="flex items-center justify-between gap-2 pt-0.5">
@@ -373,7 +378,7 @@ export function BackgroundTab({
 
           {/* Length Sync + Transition Controls */}
           <div className="pt-1 border-t border-zinc-800/80 grid grid-cols-12 gap-2 items-center">
-            <div className={mediaItems.length > 1 ? "col-span-7 space-y-1" : "col-span-12 space-y-1"}>
+            <div className="col-span-12 space-y-1">
               <div className="text-[10px] text-zinc-400">If shorter than narration</div>
               <div className="grid grid-cols-3 gap-1">
                 {FIT_OPTIONS.map((opt) => {
@@ -398,32 +403,29 @@ export function BackgroundTab({
             </div>
 
             {mediaItems.length > 1 && (
-              <div className="col-span-5 space-y-1">
-                <div className="text-[10px] text-zinc-400">Transition</div>
-                <div className="grid grid-cols-2 gap-1">
-                  {(
-                    [
-                      { id: "cut", label: "Cut" },
-                      { id: "crossfade", label: "Fade" },
-                    ] as { id: MediaTransition; label: string }[]
-                  ).map((opt) => {
-                    const active = mediaTransition === opt.id;
-                    return (
-                      <button
-                        key={opt.id}
-                        type="button"
-                        onClick={() => onChangeTransition(opt.id)}
-                        className={`h-7 rounded-md border text-[10.5px] font-medium transition-colors cursor-pointer ${
-                          active
-                            ? "border-amber-500 bg-amber-500/15 text-amber-300"
-                            : "border-zinc-800 bg-[#18181B] text-zinc-400 hover:text-zinc-200"
-                        }`}
-                      >
-                        {opt.label}
-                      </button>
-                    );
-                  })}
-                </div>
+              <div className="col-span-12 flex items-center gap-2 text-[10.5px] text-zinc-400">
+                <label className="flex items-center gap-2 shrink-0">
+                  Transition
+                  <select
+                    value={mediaTransition}
+                    onChange={(e) => onChangeTransition(e.target.value as MediaTransition)}
+                    className={fieldClass}
+                  >
+                    {TRANSITIONS.map((t) => (
+                      <option key={t.id} value={t.id}>{t.label}</option>
+                    ))}
+                  </select>
+                </label>
+                {mediaTransition !== "cut" && (
+                  <>
+                    <input
+                      type="range" min={0.2} max={2} step={0.1} value={transitionSec} aria-label="Transition length"
+                      onChange={(e) => onChangeTransitionSec(Number(e.target.value))}
+                      className="notcher-slider flex-1 min-w-0"
+                    />
+                    <span className="text-amber-400 font-medium tabular-nums">{transitionSec.toFixed(1)}s</span>
+                  </>
+                )}
               </div>
             )}
           </div>
@@ -441,6 +443,21 @@ export function BackgroundTab({
             </div>
           )}
         </div>
+      )}
+
+      {selected && (
+        <EffectsPanel
+          item={selected}
+          position={mediaItems.indexOf(selected) + 1}
+          count={mediaItems.length}
+          onChange={(patch) => onUpdateItem(selected.id, patch)}
+          onUseOnAll={() => {
+            const { motion, motion_strength, look, overlay, fx_strength } = selected;
+            onReplaceItems((items) => items.map((it) => ({ ...it, motion, motion_strength, look, overlay, fx_strength })));
+          }}
+          onMatchStory={() => onReplaceItems((items) => matchStory(items, script))}
+          onSurprise={() => onReplaceItems(surprise)}
+        />
       )}
 
       {/* Common Aspect Ratios ONLY */}

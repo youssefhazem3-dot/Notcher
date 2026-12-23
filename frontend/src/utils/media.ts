@@ -1,3 +1,4 @@
+import { defaultEffects } from "./effects";
 import type {
   AspectPreset,
   MediaFitMode,
@@ -98,20 +99,21 @@ export interface TimelineSpan {
   end: number;
 }
 
+/** How long two neighbours share the screen while one changes into the other. */
+export const sharedSeconds = (transition: MediaTransition, wanted: number, before: number, after: number) =>
+  transition === "cut" ? 0 : Math.min(wanted, before * 0.35, after * 0.35);
+
 export function computeTimelineSpans(
   items: MediaTimelineItem[],
   transition: MediaTransition,
-  transitionDur = 0.4
+  transitionDur: number
 ): { spans: TimelineSpan[]; totalDuration: number } {
   const spans: TimelineSpan[] = [];
   let cursor = 0;
   for (let i = 0; i < items.length; i++) {
     const item = items[i];
     const dur = Math.max(0.5, item.duration);
-    let overlap = 0;
-    if (i > 0 && transition === "crossfade") {
-      overlap = Math.min(transitionDur, items[i - 1].duration * 0.35, dur * 0.35);
-    }
+    const overlap = i > 0 ? sharedSeconds(transition, transitionDur, items[i - 1].duration, dur) : 0;
     const start = Math.max(0, cursor - overlap);
     const end = start + dur;
     spans.push({ item, start, end });
@@ -179,7 +181,7 @@ export function scenesToTimelineItems(scenes: ScenePlanItem[]): MediaTimelineIte
       duration: Math.max(1.5, s.duration),
       trim_start: 0,
       trim_end: null,
-      ken_burns: true,
+      ...defaultEffects(true),
       paragraph_start: s.paragraph_start,
       paragraph_end: s.paragraph_end,
     }));

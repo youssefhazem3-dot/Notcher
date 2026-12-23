@@ -14,23 +14,15 @@ from backend.services.ffmpeg_locator import (
     FONTS_DIR,
     build_h264_codec_args,
     detect_best_encoder,
+    escape_ffmpeg_filter_path,
     find_ffmpeg,
     run_ffmpeg_with_progress,
 )
-from backend.services.media_timeline import build_timeline_video, resolve_timeline
+from backend.services.media_timeline import Finish, build_timeline_video, resolve_timeline
 from backend.services.soundscape import mix_soundtrack
 from backend.services.title_card import render_reddit_title_card
 from backend.services.tts import tts_provider
 from backend.services.video_probe import compute_target_dimensions
-
-
-def escape_ffmpeg_filter_path(path: Path) -> str:
-    """Escape Windows path for FFmpeg libass filter arguments (e.g. C\\:/dir/file.ass)."""
-    posix = path.resolve().as_posix()
-    posix = posix.replace("\\", "/")
-    posix = posix.replace(":", r"\:")
-    posix = posix.replace("'", r"\'")
-    return posix
 
 
 @dataclass
@@ -302,6 +294,8 @@ class RenderManager:
                 )
 
             encoder = detect_best_encoder()
+            temp_mp4 = work_dir / "render_part.mp4"
+            finished = False
 
             if timeline.use_direct_video_fast_path:
                 bg_source = timeline.segments[0].path
@@ -317,12 +311,15 @@ class RenderManager:
                     progress=35.0,
                 )
 
+                # A track that repeats needs its captions added afterwards; any other gets them now
+                finished = not timeline.loop_cycle
+
                 def on_timeline_progress(ratio: float) -> None:
                     self._emit(
                         job,
                         state="rendering",
-                        stage_label=f"Composing media timeline ({int(ratio * 100)}%)...",
-                        progress=round(35.0 + ratio * 18.0, 1),
+                        stage_label=f"{'Rendering MP4' if finished else 'Composing media timeline'} ({int(ratio * 100)}%)...",
+                        progress=round(35.0 + ratio * (62.0 if finished else 18.0), 1),
                     )
 
                 def set_proc(p: Optional[asyncio.subprocess.Process]) -> None:
@@ -340,6 +337,7 @@ class RenderManager:
                     cancel_event=job.cancel_event,
                     on_progress=on_timeline_progress,
                     set_active_proc=set_proc,
+                    finish=Finish(ass_path, FONTS_DIR, title_card_path, synth.title_duration) if finished else None,
                 )
                 if not ok_tl:
                     raise RuntimeError(f"Media timeline composition failed: {err_tl or 'unknown error'}")
@@ -349,41 +347,27 @@ class RenderManager:
                 prog_start = 54.0
                 prog_span = 44.0
 
-            temp_mp4 = work_dir / "render_part.mp4"
-            self._emit(
-                job,
-                state="rendering",
-                stage_label=f"Rendering {target_w}×{target_h} MP4 ({encoder.label})...",
-                progress=prog_start,
-            )
-
-            ok, err_msg = await self._run_ffmpeg_encode(
-                job=job,
-                ffmpeg=ffmpeg,
-                bg_video=bg_source,
-                narration_audio=soundtrack,
-                ass_file=ass_path,
-                temp_mp4=temp_mp4,
-                total_duration=synth.duration,
-                target_w=target_w,
-                target_h=target_h,
-                use_qsv=encoder.hardware,
-                title_card_path=title_card_path,
-                title_duration=synth.title_duration,
-                loop_bg=loop_bg,
-                already_scaled=already_scaled,
-                progress_start=prog_start,
-                progress_span=prog_span,
-            )
-
-            # Seamless fallback to CPU libx264 if hardware encoder fails on unusual source format
-            if not ok and encoder.hardware:
+            if finished:
+                self._emit(job, stage_label="Adding the sound...", progress=97.5)
+                ok, err_msg = await run_ffmpeg_with_progress(
+                    cmd=[
+                        ffmpeg, "-y", "-hide_banner", "-loglevel", "error", "-i", str(bg_source), "-i", str(soundtrack),
+                        "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy", "-c:a", "aac", "-b:a", "192k",
+                        "-t", f"{synth.duration:.3f}", "-movflags", "+faststart", "-progress", "pipe:1", "-nostats",
+                        str(temp_mp4),
+                    ],
+                    expected_duration=synth.duration,
+                    cancel_event=job.cancel_event,
+                    set_active_proc=set_proc,
+                )
+            else:
                 self._emit(
                     job,
                     state="rendering",
-                    stage_label="Retrying render with CPU x264...",
-                    progress=prog_start + 1.0,
+                    stage_label=f"Rendering {target_w}×{target_h} MP4 ({encoder.label})...",
+                    progress=prog_start,
                 )
+
                 ok, err_msg = await self._run_ffmpeg_encode(
                     job=job,
                     ffmpeg=ffmpeg,
@@ -394,7 +378,7 @@ class RenderManager:
                     total_duration=synth.duration,
                     target_w=target_w,
                     target_h=target_h,
-                    use_qsv=False,
+                    use_qsv=encoder.hardware,
                     title_card_path=title_card_path,
                     title_duration=synth.title_duration,
                     loop_bg=loop_bg,
@@ -402,6 +386,33 @@ class RenderManager:
                     progress_start=prog_start,
                     progress_span=prog_span,
                 )
+
+                # Seamless fallback to CPU libx264 if hardware encoder fails on unusual source format
+                if not ok and encoder.hardware:
+                    self._emit(
+                        job,
+                        state="rendering",
+                        stage_label="Retrying render with CPU x264...",
+                        progress=prog_start + 1.0,
+                    )
+                    ok, err_msg = await self._run_ffmpeg_encode(
+                        job=job,
+                        ffmpeg=ffmpeg,
+                        bg_video=bg_source,
+                        narration_audio=soundtrack,
+                        ass_file=ass_path,
+                        temp_mp4=temp_mp4,
+                        total_duration=synth.duration,
+                        target_w=target_w,
+                        target_h=target_h,
+                        use_qsv=False,
+                        title_card_path=title_card_path,
+                        title_duration=synth.title_duration,
+                        loop_bg=loop_bg,
+                        already_scaled=already_scaled,
+                        progress_start=prog_start,
+                        progress_span=prog_span,
+                    )
 
             if not ok:
                 raise RuntimeError(f"FFmpeg render failed: {err_msg or 'unknown error'}")
