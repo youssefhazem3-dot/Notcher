@@ -363,6 +363,38 @@ class BuildScriptResponse(BaseModel):
     retry_after: Optional[float] = None
 
 
+class PictureStory(BaseModel):
+    """A picture and what is read while it shows."""
+
+    id: str
+    name: str = ""
+    text: str = ""
+    emotions: str = ""
+    is_image: bool = True
+
+
+class EffectPick(BaseModel):
+    id: str = ""
+    motion: Motion = "none"
+    motion_strength: float = 1.0
+    overlay: Overlay = "none"
+    look: Look = "none"
+    fx_strength: float = 1.0
+
+
+class PickEffectsRequest(BaseModel):
+    pictures: list[PictureStory] = Field(min_length=1)
+    before: list[EffectPick] = Field(default_factory=list)
+    ai: AISettings = Field(default_factory=AISettings)
+
+
+class PickEffectsResponse(BaseModel):
+    picks: list[EffectPick] = Field(default_factory=list)
+    problem: Literal["", "busy", "blocked", "fatal"] = ""
+    problem_reason: str = ""
+    retry_after: Optional[float] = None
+
+
 class NarrationRequest(BaseModel):
     title: str = ""
     text: str = Field(min_length=1)

@@ -24,7 +24,8 @@ import {
   withCast,
 } from "./project";
 import { useRenderQueue } from "./useRenderQueue";
-import { defaultEffects } from "./utils/effects";
+import { defaultEffects, effectsOf, matchStory, pictureStories, surprise } from "./utils/effects";
+import { runInSections } from "./utils/sections";
 import { estimateNarrationSeconds, scenesToTimelineItems } from "./utils/media";
 import { castColors, isExpressiveVoice, paragraphMapper, profilesInScene, voiceSourceOf } from "./utils/story";
 import type {
@@ -42,6 +43,7 @@ import type {
   MusicSettings,
   MusicTrack,
   NarrationStatus,
+  PictureEffects,
   OutputQuality,
   Project,
   ProjectData,
@@ -166,6 +168,10 @@ export default function App() {
   const [loadingVoices, setLoadingVoices] = useState(true);
   const [characters, setCharacters] = useState<DetectedCharacter[]>([]);
   const [directing, setDirecting] = useState(false);
+  const [pickingEffects, setPickingEffects] = useState(false);
+  const [effectsNote, setEffectsNote] = useState("");
+  // What every picture had before the last change to all of them
+  const [effectsBefore, setEffectsBefore] = useState<Map<string, PictureEffects> | null>(null);
   const [scriptNote, setScriptNote] = useState("");
   const [scriptNonce, setScriptNonce] = useState(0);
   const [sounds, setSounds] = useState<{ music: MusicTrack[]; sfx: { path: string; label: string }[] }>({ music: [], sfx: [] });
@@ -197,7 +203,8 @@ export default function App() {
   const [preparingBatch, setPreparingBatch] = useState(false);
 
   // Work that writes into the open chapter; switching away meanwhile would lose it
-  const locked = directing || aiPlanning || aiGenerating || aiBusySceneId !== null || pickingMedia || portraitBusy !== null;
+  const aiReady = aiSettings.enabled && aiSettings.text_provider !== "builtin";
+  const locked = directing || pickingEffects || aiPlanning || aiGenerating || aiBusySceneId !== null || pickingMedia || portraitBusy !== null;
 
   const effectiveVoice = useMemo(() => withCast(voiceSettings, autoCast), [voiceSettings, autoCast]);
   const colorsFor = useCallback(
@@ -582,70 +589,26 @@ export default function App() {
     const waiting = chapterRef.current.script.filter((l) => l.source === "auto" || (startOver && l.source === "ai"));
     if (waiting.length === 0) return;
     const total = waiting.length;
-    const queue: { ids: string[]; context: boolean }[] = [];
-    for (let i = 0; i < total; i += 45) queue.push({ ids: waiting.slice(i, i + 45).map((l) => l.id), context: true });
 
     setToastError(null);
     setDirecting(true);
-    let handled = 0;
-    let skipped = 0;
-    let busyTries = 0;
-    let reason = "";
-    let ended = "";
-    try {
-      while (queue.length > 0) {
-        const part = queue[0];
-        setScriptNote(`Directing line ${handled + 1} of ${total}...`);
+    const result = await runInSections({
+      ids: waiting.map((l) => l.id), size: 45, smallest: 6, noun: "line", stopped, onNote: setScriptNote,
+      send: async (ids, whole) => {
         const res = await api.buildScript({
           text: chapterText,
           narrator_voice: voiceSettings.voice,
           source_preference: voiceSourceOf(voiceSettings.voice),
           previous: chapterRef.current.script,
           use_ai: true,
-          direct_ids: part.ids,
-          direct_context: part.context,
+          direct_ids: ids,
+          direct_context: whole,
           known_characters: profiles.map((p) => p.name),
           ai: aiSettings,
         });
-        if (stopped()) return;
-        if (chapterRef.current.text !== chapterText) {
-          ended = "Stopped because the chapter text changed.";
-          break;
-        }
-        if (res.problem) reason = res.problem_reason;
-
-        if (res.problem === "busy") {
-          busyTries += 1;
-          if (busyTries > 5) {
-            ended = `Paused at line ${handled + 1} of ${total}: ${reason}`;
-            break;
-          }
-          for (let left = Math.ceil(res.retry_after ?? 10 * busyTries); left > 0; left--) {
-            setScriptNote(`The AI is busy. Line ${handled + 1} of ${total} continues in ${left}s...`);
-            await sleep(1000);
-            if (stopped()) return;
-          }
-          continue;
-        }
-        if (res.problem === "fatal") {
-          ended = `Stopped at line ${handled + 1} of ${total}: ${reason}`;
-          break;
-        }
-        queue.shift();
-        busyTries = 0;
-        if (res.problem === "blocked" && part.ids.length > 6) {
-          // Narrow it down, so one refused sentence does not cost the whole section
-          const half = Math.ceil(part.ids.length / 2);
-          queue.unshift({ ids: part.ids.slice(0, half), context: false }, { ids: part.ids.slice(half), context: false });
-          continue;
-        }
-        handled += part.ids.length;
-        if (res.problem === "blocked") {
-          skipped += part.ids.length;
-          continue;
-        }
-        const directed = new Map(res.lines.filter((l) => part.ids.includes(l.id)).map((l) => [l.id, l]));
-        skipped += [...directed.values()].filter((l) => l.source === "auto").length;
+        if (stopped() || res.problem) return { reply: res, missed: 0 };
+        if (chapterRef.current.text !== chapterText) return "Stopped because the chapter text changed.";
+        const directed = new Map(res.lines.filter((l) => ids.includes(l.id)).map((l) => [l.id, l]));
         setScript((prev) =>
           prev.map((l) => {
             const next = directed.get(l.id);
@@ -653,19 +616,17 @@ export default function App() {
           })
         );
         setCharacters(res.characters);
-        await sleep(0); // let the edit land before it is sent back as "previous"
-      }
-      setScriptNote(
-        ended ||
-          (skipped
-            ? `Done. The AI skipped ${skipped} of ${total} lines, which keep the built-in detection. ${reason}`
-            : `Directed by ${aiSettings.text_model}`)
-      );
-    } catch (err) {
-      if (!stopped()) setScriptNote(`Stopped at line ${handled + 1} of ${total}: ${message(err, "AI direction failed")}`);
-    } finally {
-      if (!stopped()) setDirecting(false);
-    }
+        return { reply: res, missed: [...directed.values()].filter((l) => l.source === "auto").length };
+      },
+    });
+    if (!result) return;
+    setDirecting(false);
+    setScriptNote(
+      result.ended ||
+        (result.skipped
+          ? `Done. The AI skipped ${result.skipped} of ${total} lines, which keep the built-in detection. ${result.reason}`
+          : `Directed by ${aiSettings.text_model}`)
+    );
   };
 
   const updateLine = useCallback(
@@ -861,6 +822,74 @@ export default function App() {
     [setMediaItems]
   );
 
+  /** Changes the effects of all pictures at once, remembering the old ones for Undo. */
+  const changeAllEffects = (change: (items: MediaTimelineItem[]) => MediaTimelineItem[], note: string) => {
+    setEffectsBefore(new Map(chapterRef.current.media_items.map((it) => [it.id, effectsOf(it)])));
+    setMediaItems(change);
+    setEffectsNote(note);
+  };
+
+  const undoAllEffects = () => {
+    setMediaItems((prev) => prev.map((it) => ({ ...it, ...effectsBefore?.get(it.id) })));
+    setEffectsBefore(null);
+    setEffectsNote("Back to the effects you had before.");
+  };
+
+  useEffect(() => {
+    setEffectsBefore(null);
+    setEffectsNote("");
+  }, [chapterId, project?.id]);
+
+  const effectsRunRef = useRef(0);
+  const stopPickingEffects = () => {
+    effectsRunRef.current += 1;
+    setPickingEffects(false);
+    setEffectsNote("Stopped. Pictures already done keep their new effects.");
+  };
+
+  /** The Story Brain reads what is told during each picture and chooses its effects. */
+  const handlePickEffects = async () => {
+    const run = ++effectsRunRef.current;
+    const stopped = () => run !== effectsRunRef.current;
+    const items = chapterRef.current.media_items;
+    const story = new Map(pictureStories(items, shownScript).map((p) => [p.id, p]));
+    // Whatever the AI skips still gets something fitting
+    const spare = new Map(matchStory(items, shownScript).map((it) => [it.id, effectsOf(it)]));
+    const done = new Map<string, PictureEffects>();
+    const apply = (picked: Map<string, PictureEffects>) =>
+      setMediaItems((prev) => prev.map((it) => ({ ...it, ...picked.get(it.id) })));
+
+    setPickingEffects(true);
+    setEffectsBefore(new Map(items.map((it) => [it.id, effectsOf(it)])));
+    const result = await runInSections({
+      ids: items.map((it) => it.id), size: 10, smallest: 1, noun: "picture", stopped, onNote: setEffectsNote,
+      send: async (ids) => {
+        const res = await api.pickEffects({
+          pictures: ids.map((id) => story.get(id)!),
+          before: [...done].slice(-3).map(([id, effects]) => ({ id, ...effects })),
+          ai: aiSettings,
+        });
+        if (stopped() || res.problem) return { reply: res, missed: 0 };
+        const picked = new Map(res.picks.map(({ id, ...effects }) => [id, effects]));
+        picked.forEach((effects, id) => done.set(id, effects));
+        apply(picked);
+        return { reply: res, missed: ids.length - picked.size };
+      },
+    });
+    if (!result) return;
+    setPickingEffects(false);
+    if (result.ended) {
+      setEffectsNote(result.ended);
+      return;
+    }
+    apply(new Map([...spare].filter(([id]) => !done.has(id))));
+    setEffectsNote(
+      result.skipped
+        ? `Done. The AI skipped ${result.skipped} of ${items.length} pictures and keywords were used there instead. ${result.reason}`
+        : `Chosen by ${aiSettings.text_model} for all ${items.length} pictures.`
+    );
+  };
+
   const handleMoveMediaItem = useCallback(
     (id: string, dir: -1 | 1) =>
       setMediaItems((prev) => {
@@ -903,8 +932,7 @@ export default function App() {
         return items.map((it) => {
           const old = prev.find((p) => p.id === it.id);
           if (!old) return it;
-          const { motion, motion_strength, look, overlay, fx_strength } = old;
-          return { ...it, motion, motion_strength, look, overlay, fx_strength };
+          return { ...it, ...effectsOf(old) };
         });
       });
       setSelectedMediaId((cur) => cur || items[0].id);
@@ -1263,7 +1291,7 @@ export default function App() {
                   colors={colors}
                   sfx={sounds.sfx}
                   directing={directing}
-                  aiReady={aiSettings.enabled && aiSettings.text_provider !== "builtin"}
+                  aiReady={aiReady}
                   note={scriptNote}
                   activeLineId={activeLineId}
                   audio={lineAudio}
@@ -1344,8 +1372,19 @@ export default function App() {
                   mediaTransition={mediaTransition}
                   transitionSec={transitionSec}
                   onChangeTransitionSec={setTransitionSec}
-                  onReplaceItems={setMediaItems}
-                  script={shownScript}
+                  aiReady={aiReady}
+                  pickingEffects={pickingEffects}
+                  effectsNote={effectsNote}
+                  onPickEffects={handlePickEffects}
+                  onStopPicking={stopPickingEffects}
+                  onMatchStory={() =>
+                    changeAllEffects((items) => matchStory(items, shownScript), "Matched to the words and emotions of the story.")
+                  }
+                  onRandomEffects={() => changeAllEffects(surprise, "Random effects on every picture. Click again for another mix.")}
+                  onCopyEffects={(from) =>
+                    changeAllEffects((items) => items.map((it) => ({ ...it, ...effectsOf(from) })), "Every picture now has the same effects.")
+                  }
+                  onUndoEffects={effectsBefore && !pickingEffects ? undoAllEffects : undefined}
                   outputQuality={outputQuality}
                   aspectRatio={aspectRatio}
                   estimatedAudioSec={estimatedAudioSec}

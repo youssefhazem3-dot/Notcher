@@ -147,3 +147,27 @@ def test_every_transition_and_layer_keeps_exact_timing(tmp_path, monkeypatch):
     # The kinds the mix leaves out
     for kind in set(kinds) - set(timeline.MIX_ORDER):
         asyncio.run(build(kind, items[:2]))
+
+
+def test_ai_picks_effects_for_each_picture(monkeypatch):
+    from backend.models import AISettings, EffectPick, PictureStory
+    from backend.services import ai_providers, effects_director as director
+
+    # The prompt must offer exactly what exists
+    for menu, kind in ((director._MOTIONS, Motion), (director._OVERLAYS, Overlay), (director._LOOKS, Look)):
+        assert set(menu) == set(get_args(kind))
+    asked = []
+
+    async def brain(system, prompt, ai):
+        asked.append(prompt)
+        return """Sure! {"pictures":[{"i":0,"motion":"Zoom In","motion_strength":9,"overlay":"rain","look":"moonlight"},
+            {"i":1,"motion":"quake","overlay":"lasers","look":"neon","fx_strength":"strong"}]}"""
+
+    monkeypatch.setattr(ai_providers, "call_text_brain", brain)
+    pictures = [PictureStory(id="a", name="Rooftop", text="It rained. " * 400), PictureStory(id="b", is_image=False),
+                PictureStory(id="c")]
+    picks = asyncio.run(director.pick_effects(pictures, [EffectPick(look="noir")], AISettings()))
+    assert [p.id for p in picks] == ["a", "b"]  # the one the model forgot is left out, not invented
+    assert (picks[0].motion, picks[0].motion_strength, picks[0].overlay, picks[0].look) == ("zoom_in", 1.6, "rain", "moonlight")
+    assert (picks[1].motion, picks[1].overlay, picks[1].look, picks[1].fx_strength) == ("none", "none", "neon", 1.0)
+    assert "look noir" in asked[0] and len(asked[0]) < 3500

@@ -1,4 +1,4 @@
-import type { Look, MediaTimelineItem, MediaTransition, Motion, Overlay, PictureEffects, ScriptLine } from "../types";
+import type { Look, MediaTimelineItem, MediaTransition, Motion, Overlay, PictureEffects, PictureStory, ScriptLine } from "../types";
 
 type Option<T> = { id: T; label: string; hint: string };
 
@@ -81,6 +81,10 @@ export const defaultEffects = (isImage: boolean): PictureEffects => ({
   look: "none",
   overlay: "none",
   fx_strength: 1,
+});
+
+export const effectsOf = ({ motion, motion_strength, look, overlay, fx_strength }: PictureEffects): PictureEffects => ({
+  motion, motion_strength, look, overlay, fx_strength,
 });
 
 /** Items saved before effects existed had only an on/off "slow zoom". */
@@ -359,12 +363,51 @@ const FEELING_OF: Partial<Record<ScriptLine["emotion"], keyof typeof FEELINGS>> 
   happy: "joy", excited: "joy", teasing: "joy",
 };
 
+/** The lines read while each picture shows. */
+function linesPerItem(items: MediaTimelineItem[], script: ScriptLine[]): ScriptLine[][] {
+  if (items.every((it) => it.paragraph_start != null)) {
+    return items.map((it) =>
+      script.filter((l) => l.paragraph >= it.paragraph_start! && l.paragraph <= Math.max(it.paragraph_start!, it.paragraph_end ?? 0))
+    );
+  }
+  // Pictures the user added are not tied to paragraphs: share the story out by how long each one shows
+  const time = items.reduce((sum, it) => sum + it.duration, 0);
+  const length = script.reduce((sum, l) => sum + l.text.length, 0);
+  let from = 0;
+  return items.map((it) => {
+    const to = from + it.duration / time;
+    let at = 0;
+    const lines = script.filter((l) => {
+      const middle = (at + l.text.length / 2) / length;
+      at += l.text.length;
+      return middle >= from && middle < to;
+    });
+    from = to;
+    return lines;
+  });
+}
+
+/** What the AI is told about each picture. */
+export function pictureStories(items: MediaTimelineItem[], script: ScriptLine[]): PictureStory[] {
+  const lines = linesPerItem(items, script);
+  return items.map((it, i) => {
+    const counts = new Map<string, number>();
+    for (const l of lines[i]) if (l.emotion !== "neutral") counts.set(l.emotion, (counts.get(l.emotion) ?? 0) + 1);
+    return {
+      id: it.id,
+      name: it.info.filename,
+      text: lines[i].map((l) => l.text).join(" "),
+      emotions: [...counts].sort((a, b) => b[1] - a[1]).slice(0, 5).map(([e, n]) => `${e} x${n}`).join(", "),
+      is_image: (it.info.media_type ?? "video") === "image",
+    };
+  });
+}
+
 /** Camera, atmosphere and colors for each picture, from the words and emotions read while it shows. */
 export function matchStory(items: MediaTimelineItem[], script: ScriptLine[]): MediaTimelineItem[] {
+  const told = linesPerItem(items, script);
   return items.map((item, i) => {
-    const from = item.paragraph_start ?? -1;
-    const to = Math.max(from, item.paragraph_end ?? from);
-    const lines = from < 0 ? [] : script.filter((l) => l.paragraph >= from && l.paragraph <= to);
+    const lines = told[i];
     const totals = new Map<string, number>();
     for (const l of lines) {
       const f = FEELING_OF[l.emotion];

@@ -33,7 +33,7 @@
 - **Expressive Voices (optional):** Google Gemini TTS with your own API key, or a [Chatterbox](https://github.com/resemble-ai/chatterbox) server you run yourself (default ports 8004 or 4123).
 - **Full Narration Preview:** Hear the chapter with its pictures and captions in sync before rendering. Finished lines are cached, so changing one line only re-records that line.
 - **Pictures Timed to the Reading:** AI scenes change exactly when their paragraphs are read.
-- **Living Pictures:** 16 camera moves (including a "Director" that travels between close-ups for as long as a picture stays), 16 atmospheres (rain, storm, embers, sakura, fog, speed lines...), 12 color looks and 12 transitions, previewed live. **Match story** picks them from the words and emotions being read.
+- **Living Pictures:** 16 camera moves (including a "Director" that travels between close-ups for as long as a picture stays), 16 atmospheres (rain, storm, embers, sakura, fog, speed lines...), 12 color looks and 12 transitions, previewed live. **AI picks** has your AI text model choose them for every picture from what is happening in the story; **Match story** does it instantly by keywords and emotions.
 - **Music & Effects:** Built-in or your own tracks, matched to the story's mood, lowered under speech, with loudness evened out to about -16 LUFS.
 - **Render Queue:** Render several chapters into one folder, one after another.
 - **Reddit-Style Intro Title Card:** Add an optional chapter title to show a crisp Reddit-style story card at the start while the narrator reads the title, pauses cleanly, and then begins the chapter (auto-supports LTR & Arabic/RTL titles).

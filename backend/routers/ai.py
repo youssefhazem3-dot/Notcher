@@ -13,12 +13,16 @@ from backend.models import (
     DiscoverModelsResponse,
     GenerateSceneImageRequest,
     GenerateSceneImageResponse,
+    PickEffectsRequest,
+    PickEffectsResponse,
     PlanScenesRequest,
     PlanScenesResponse,
 )
 from backend.services.ai_providers import discover_models, generate_image_file
 from backend.services.ai_scenes import plan_scenes_for_chapter, with_character_looks
+from backend.services.effects_director import pick_effects
 from backend.services.projects import media_dir
+from backend.services.script import DirectionProblem
 from backend.services.video_probe import is_image_path, probe_video_info
 
 router = APIRouter(prefix="/ai", tags=["ai"])
@@ -40,6 +44,16 @@ async def ai_discover_models(req: DiscoverModelsRequest) -> DiscoverModelsRespon
         raise HTTPException(status_code=400, detail=str(exc))
     except Exception as exc:
         raise HTTPException(status_code=502, detail=str(exc))
+
+
+@router.post("/pick-effects", response_model=PickEffectsResponse)
+async def ai_pick_effects(req: PickEffectsRequest) -> PickEffectsResponse:
+    if not req.ai.enabled or req.ai.text_provider == "builtin":
+        raise HTTPException(status_code=400, detail="Choose a Story Brain under AI Studio > AI Models first.")
+    try:
+        return PickEffectsResponse(picks=await pick_effects(req.pictures, req.before, req.ai))
+    except DirectionProblem as exc:
+        return PickEffectsResponse(problem=exc.kind, problem_reason=str(exc), retry_after=exc.retry_after)
 
 
 @router.post("/plan-scenes", response_model=PlanScenesResponse)

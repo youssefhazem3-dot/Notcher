@@ -11,9 +11,9 @@ import {
   VolumeX,
 } from "lucide-react";
 import { useMemo } from "react";
-import { MOTIONS, TRANSITIONS, matchStory, surprise } from "../utils/effects";
+import { MOTIONS, TRANSITIONS } from "../utils/effects";
 import { canSync } from "../utils/story";
-import { EffectsPanel } from "./EffectsPanel";
+import { AllEffects, EffectsPanel } from "./EffectsPanel";
 import { fieldClass } from "./ui";
 import { api } from "../api";
 import type {
@@ -22,7 +22,6 @@ import type {
   MediaTimelineItem,
   MediaTransition,
   OutputQuality,
-  ScriptLine,
 } from "../types";
 import {
   computeOutputSpec,
@@ -37,8 +36,15 @@ interface BackgroundTabProps {
   mediaTransition: MediaTransition;
   transitionSec: number;
   onChangeTransitionSec: (v: number) => void;
-  onReplaceItems: (change: (items: MediaTimelineItem[]) => MediaTimelineItem[]) => void;
-  script: ScriptLine[];
+  aiReady: boolean;
+  pickingEffects: boolean;
+  effectsNote: string;
+  onPickEffects: () => void;
+  onStopPicking: () => void;
+  onMatchStory: () => void;
+  onRandomEffects: () => void;
+  onCopyEffects: (from: MediaTimelineItem) => void;
+  onUndoEffects?: () => void;
   outputQuality: OutputQuality;
   aspectRatio: AspectPreset;
   estimatedAudioSec: number;
@@ -86,8 +92,15 @@ export function BackgroundTab({
   mediaTransition,
   transitionSec,
   onChangeTransitionSec,
-  onReplaceItems,
-  script,
+  aiReady,
+  pickingEffects,
+  effectsNote,
+  onPickEffects,
+  onStopPicking,
+  onMatchStory,
+  onRandomEffects,
+  onCopyEffects,
+  onUndoEffects,
   outputQuality,
   aspectRatio,
   estimatedAudioSec,
@@ -161,6 +174,19 @@ export function BackgroundTab({
           </button>
         )}
       </div>
+
+      {mediaItems.length > 0 && (
+        <AllEffects
+          aiReady={aiReady}
+          picking={pickingEffects}
+          note={effectsNote}
+          onPick={onPickEffects}
+          onStop={onStopPicking}
+          onMatchStory={onMatchStory}
+          onRandom={onRandomEffects}
+          onUndo={onUndoEffects}
+        />
+      )}
 
       {canSync(mediaItems) && (
         <label className="flex items-center gap-2 text-[11.5px] text-zinc-300 cursor-pointer">
@@ -451,12 +477,7 @@ export function BackgroundTab({
           position={mediaItems.indexOf(selected) + 1}
           count={mediaItems.length}
           onChange={(patch) => onUpdateItem(selected.id, patch)}
-          onUseOnAll={() => {
-            const { motion, motion_strength, look, overlay, fx_strength } = selected;
-            onReplaceItems((items) => items.map((it) => ({ ...it, motion, motion_strength, look, overlay, fx_strength })));
-          }}
-          onMatchStory={() => onReplaceItems((items) => matchStory(items, script))}
-          onSurprise={() => onReplaceItems(surprise)}
+          onCopyToAll={() => onCopyEffects(selected)}
         />
       )}
 

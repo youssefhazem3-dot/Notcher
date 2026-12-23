@@ -1,4 +1,4 @@
-import { Copy, Dices, Sparkles } from "lucide-react";
+import { Copy, Dices, Sparkles, Square, Undo2 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { api } from "../api";
 import type { MediaTimelineItem, Motion, PictureEffects } from "../types";
@@ -40,12 +40,10 @@ interface EffectsPanelProps {
   position: number;
   count: number;
   onChange: (patch: Partial<PictureEffects>) => void;
-  onUseOnAll: () => void;
-  onMatchStory: () => void;
-  onSurprise: () => void;
+  onCopyToAll: () => void;
 }
 
-export function EffectsPanel({ item, position, count, onChange, onUseOnAll, onMatchStory, onSurprise }: EffectsPanelProps) {
+export function EffectsPanel({ item, position, count, onChange, onCopyToAll }: EffectsPanelProps) {
   const [tab, setTab] = useState<"motion" | "overlay" | "look">("motion");
   const focus = useFocus(item);
   const isImage = (item.info.media_type ?? "video") === "image";
@@ -56,20 +54,12 @@ export function EffectsPanel({ item, position, count, onChange, onUseOnAll, onMa
     <div className="shrink-0 rounded-xl border border-zinc-800 bg-[#121215] p-2.5 space-y-2">
       <div className="flex items-center gap-1.5 flex-wrap">
         <span className="text-[11px] font-medium text-zinc-200 mr-auto">
-          {count > 1 ? `Effects for picture ${position}` : "Effects"}
+          {count > 1 ? `Only picture ${position}` : "Effects"}
         </span>
-        <button type="button" onClick={onMatchStory} title="Pick effects for every picture from what is being read" className={smallButtonClass}>
-          <Sparkles className="w-3 h-3 text-amber-400" />
-          Match story
-        </button>
-        <button type="button" onClick={onSurprise} title="Random effects on every picture" className={smallButtonClass}>
-          <Dices className="w-3 h-3 text-amber-400" />
-          Surprise me
-        </button>
         {count > 1 && (
-          <button type="button" onClick={onUseOnAll} title="Give every picture the effects of this one" className={smallButtonClass}>
+          <button type="button" onClick={onCopyToAll} title="Give every picture the effects of this one" className={smallButtonClass}>
             <Copy className="w-3 h-3 text-amber-400" />
-            Use on all
+            Copy to all pictures
           </button>
         )}
       </div>
@@ -133,6 +123,59 @@ export function EffectsPanel({ item, position, count, onChange, onUseOnAll, onMa
           />
         )
       )}
+    </div>
+  );
+}
+
+interface AllEffectsProps {
+  aiReady: boolean;
+  picking: boolean;
+  note: string;
+  onPick: () => void;
+  onStop: () => void;
+  onMatchStory: () => void;
+  onRandom: () => void;
+  onUndo?: () => void;
+}
+
+/** One click for every picture in the chapter. */
+export function AllEffects({ aiReady, picking, note, onPick, onStop, onMatchStory, onRandom, onUndo }: AllEffectsProps) {
+  return (
+    <div className="shrink-0 rounded-xl border border-amber-500/30 bg-amber-500/[0.04] p-2.5 space-y-2">
+      <div className="flex items-center justify-between gap-2 h-6">
+        <span className="text-[11.5px] font-medium text-zinc-100">Effects for all pictures</span>
+        {onUndo && (
+          <button type="button" onClick={onUndo} title="Bring back the effects from before the last change to all pictures" className={smallButtonClass}>
+            <Undo2 className="w-3 h-3" />
+            Undo
+          </button>
+        )}
+      </div>
+      <div className="grid grid-cols-3 gap-1.5">
+        <button
+          type="button"
+          onClick={picking ? onStop : onPick}
+          disabled={!picking && !aiReady}
+          title={aiReady ? "Your AI reads what happens during each picture and chooses its effects" : "Choose a Story Brain under AI Studio > AI Models to use this"}
+          className="h-8 px-2 rounded-lg bg-amber-500 hover:bg-amber-400 disabled:bg-zinc-800 disabled:text-zinc-500 text-[#0E0E10] text-[11.5px] font-semibold inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer disabled:cursor-not-allowed"
+        >
+          {picking ? <Square className="w-3 h-3 fill-current" /> : <Sparkles className="w-3.5 h-3.5" />}
+          {picking ? "Stop" : "AI picks"}
+        </button>
+        <button type="button" onClick={onMatchStory} disabled={picking} title="Instant, without AI: goes by keywords and the emotions in the Script tab" className={`${smallButtonClass} !h-8`}>
+          Match story
+        </button>
+        <button type="button" onClick={onRandom} disabled={picking} title="Different random effects on every picture" className={`${smallButtonClass} !h-8`}>
+          <Dices className="w-3.5 h-3.5 text-amber-400" />
+          Random
+        </button>
+      </div>
+      <p role="status" className="text-[10.5px] leading-snug text-zinc-400">
+        {note ||
+          (aiReady
+            ? "AI picks reads the story for each picture. Match story is instant and goes by keywords."
+            : "To let AI choose, pick a Story Brain in AI Studio > AI Models.")}
+      </p>
     </div>
   );
 }

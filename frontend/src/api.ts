@@ -17,6 +17,8 @@ import type {
   Project,
   ProjectData,
   ProjectSummary,
+  EffectPick,
+  PictureStory,
   ScriptLine,
   RenderStatus,
   SavedConfig,
@@ -26,6 +28,7 @@ import type {
   VoiceSettings,
   VoiceSource,
 } from "./types";
+import type { SectionReply } from "./utils/sections";
 
 async function readErrorDetail(res: Response, fallback: string): Promise<string> {
   try {
@@ -154,6 +157,9 @@ export const api = {
   streamUrl: (videoPath: string) => `/api/media/stream?path=${encodeURIComponent(videoPath)}`,
 
   thumbnailUrl: (videoPath: string) => `/api/media/thumbnail?path=${encodeURIComponent(videoPath)}`,
+
+  pickEffects: (payload: { pictures: PictureStory[]; before: EffectPick[]; ai: AISettings }) =>
+    post<SectionReply & { picks: EffectPick[] }>("/api/ai/pick-effects", payload),
 
   mediaFocus: (path: string) => jsonFetch<[number, number][]>(`/api/media/focus?path=${encodeURIComponent(path)}`),
   /** A picture with a color look applied, exactly as exported. */

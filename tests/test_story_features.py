@@ -86,7 +86,7 @@ def test_user_choices_survive_text_edits():
 def test_ai_direction_respects_user_lines(monkeypatch):
     lines = build_script('"Hello there."\n\n"Goodbye then."')
     lines[1] = lines[1].model_copy(update={"emotion": "happy", "source": "user"})
-    monkeypatch.setattr(script_mod, "_parse_direction", lambda raw: json.loads(raw, object_hook=lambda d: d) and {
+    monkeypatch.setattr(script_mod, "_parse_direction", lambda raw, key: json.loads(raw, object_hook=lambda d: d) and {
         0: {"speaker": "Mina", "emotion": "tender", "intensity": 0.9}, 1: {"speaker": "Mina", "emotion": "angry"},
     })
 

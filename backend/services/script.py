@@ -502,12 +502,12 @@ class UnreadableReply(ValueError):
     """The model replied with something other than the requested JSON."""
 
 
-def _parse_direction(raw: str) -> dict[int, dict[str, Any]]:
+def _parse_direction(raw: str, key: str) -> dict[int, dict[str, Any]]:
     start, end = raw.find("{"), raw.rfind("}")
     if not 0 <= start < end:
         raise UnreadableReply("the model did not reply with JSON")
     out: dict[int, dict[str, Any]] = {}
-    for item in json.loads(raw[start : end + 1]).get("lines") or []:
+    for item in json.loads(raw[start : end + 1]).get(key) or []:
         if isinstance(item, dict) and str(item.get("i", "")).strip().isdigit():
             out[int(item["i"])] = item
     return out
@@ -549,6 +549,29 @@ class DirectionProblem(Exception):
         self.kind, self.retry_after = kind, retry_after
 
 
+async def ask_director(system: str, prompt: str, key: str, ai: AISettings) -> dict[int, dict[str, Any]]:
+    """Ask the text model for a numbered JSON list under `key`. Every failure becomes a DirectionProblem."""
+    from backend.services.ai_providers import (
+        _BlockedReplyError,
+        _ProviderBusyError,
+        _QuotaExceededError,
+        call_text_brain,
+    )
+
+    try:
+        return _parse_direction(await call_text_brain(system, prompt, ai), key)
+    except _QuotaExceededError as exc:
+        raise DirectionProblem("fatal" if exc.retry_after is None else "busy", str(exc), exc.retry_after)
+    except (_ProviderBusyError, httpx.TransportError) as exc:
+        raise DirectionProblem("busy", str(exc) or "The AI took too long to answer.")
+    except _BlockedReplyError as exc:
+        raise DirectionProblem("blocked", str(exc))
+    except (json.JSONDecodeError, UnreadableReply) as exc:
+        raise DirectionProblem("blocked", f"The AI's answer could not be read ({exc}).")
+    except Exception as exc:
+        raise DirectionProblem("fatal", str(exc) or type(exc).__name__)
+
+
 async def direct_script(
     lines: list[ScriptLine],
     ai: AISettings,
@@ -557,13 +580,6 @@ async def direct_script(
     with_context: bool = True,
 ) -> list[ScriptLine]:
     """Ask the text model to direct one section of the script; other lines come back unchanged."""
-    from backend.services.ai_providers import (
-        _BlockedReplyError,
-        _ProviderBusyError,
-        _QuotaExceededError,
-        call_text_brain,
-    )
-
     wanted = set(line_ids) if line_ids is not None else None
     chunk = [i for i, x in enumerate(lines) if wanted is None or x.id in wanted][:AI_LINES_PER_CALL]
     if not chunk:
@@ -583,19 +599,7 @@ async def direct_script(
         + (f"JUST BEFORE (context only):\n{context}\n" if context else "")
         + f"LINES TO DIRECT:\n{body}"
     )
-    try:
-        directed = _parse_direction(await call_text_brain(_DIRECTOR_PROMPT, prompt, ai))
-    except _QuotaExceededError as exc:
-        raise DirectionProblem("fatal" if exc.retry_after is None else "busy", str(exc), exc.retry_after)
-    except (_ProviderBusyError, httpx.TransportError) as exc:
-        raise DirectionProblem("busy", str(exc) or "The AI took too long to answer.")
-    except _BlockedReplyError as exc:
-        raise DirectionProblem("blocked", str(exc))
-    except (json.JSONDecodeError, UnreadableReply) as exc:
-        raise DirectionProblem("blocked", f"The AI's answer could not be read ({exc}).")
-    except Exception as exc:
-        raise DirectionProblem("fatal", str(exc) or type(exc).__name__)
-
+    directed = await ask_director(_DIRECTOR_PROMPT, prompt, "lines", ai)
     result = list(lines)
     for i in chunk:
         if i in directed and result[i].source != "user":

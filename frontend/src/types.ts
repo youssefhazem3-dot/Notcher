@@ -210,6 +210,16 @@ export interface VideoInfo {
   suggested_font_size: number;
 }
 
+export interface PictureStory {
+  id: string;
+  name: string;
+  text: string;
+  emotions: string;
+  is_image: boolean;
+}
+
+export type EffectPick = PictureEffects & { id: string };
+
 export interface MediaTimelineItem extends PictureEffects {
   id: string;
   info: VideoInfo;
